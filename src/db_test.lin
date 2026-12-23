@@ -1,0 +1,638 @@
+//! Layer 1–3 tests for `lin-community/db`.
+
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+import sql_builder
+import mysql
+import postgres
+
+fun MakeSampleColumns() -> List[ColumnMeta] {
+	[ColumnMeta.New("id", "bigint"), ColumnMeta.New("name", "text"), ColumnMeta.New("score", "double"), ColumnMeta.New("active", "bool"), ColumnMeta.New("note", "text"), ColumnMeta.New("raw", "blob")]
+}
+
+fun MakeSampleRow(id: I64, name: String) -> Row {
+	let cols = MakeSampleColumns()
+	let raw: List[U8] = [0x01u8, 0x02u8, 0xABu8]
+	Row.New(cols, [DbValue.Int(id), DbValue.Text(name), DbValue.Float(98.5), DbValue.Bool(true), DbValue.Null, DbValue.Bytes(raw)])
+}
+
+// ============================================================================
+// Layer 3 (Concurrent --race test placed first per C19)
+// ============================================================================
+
+@Test
+fun TestConcurrentMockDriverRace(t: ^testing.Test) {
+	let mock = MockDriver.New(.Postgres)
+	let db = mock.Database()
+	let workers: I64 = 4
+	let perWorker: I64 = 250
+	let tasks: List[Task[I64]] = []
+	var w: I64 = 0
+	for w < workers {
+		let wid = w
+		let tk = spawn {
+			var okCount: I64 = 0
+			var i: I64 = 0
+			for i < perWorker {
+				let id = wid * 10000 + i
+				let qRes = db.Query("SELECT $1", [DbValue.Int(id)])
+				match qRes {
+					.Ok(_) => {
+						okCount += 1
+					}
+					.Err(_) => {}
+				}
+				let txRes = db.WithTx((tx) => {
+					_ = try tx.Exec("UPDATE t SET v = $1", [DbValue.Int(id)])
+					try tx.Savepoint("sp_ok")
+					try tx.ReleaseSavepoint("sp_ok")
+					.Ok(.())
+				})
+				match txRes {
+					.Ok(_) => {
+						okCount += 1
+					}
+					.Err(_) => {}
+				}
+				i += 1
+			}
+			okCount
+		}
+		tasks.Push(tk)
+		w += 1
+	}
+	var totalOk: I64 = 0
+	var ti: I64 = 0
+	for ti < tasks.Len() {
+		totalOk += tasks[ti].Join()
+		ti += 1
+	}
+	t.Equal(totalOk, workers * perWorker * 2, "all concurrent query and tx ops should succeed")
+	t.Equal(mock.ActiveConns(), 0, "no leaked mock connections after concurrent load")
+	// Each iteration records: SELECT + BEGIN + UPDATE + SAVEPOINT + RELEASE SAVEPOINT + COMMIT = 6 SQLs.
+	t.Equal(mock.RecordedSqls().Len(), workers * perWorker * 6, "all SQL statements recorded")
+}
+
+// ============================================================================
+// Layer 1 (Correctness & Conversions)
+// ============================================================================
+
+@Test
+fun TestDbValueAndSqlParamRoundTrip(t: ^testing.Test) {
+	let raw: List[U8] = [10u8, 20u8, 30u8]
+	let values: List[DbValue] = [.Null, .Bool(true), .Int(-42), .Float(3.25), .Text("hello"), .Bytes(raw)]
+	let converted = ConvertSqlParams([sql_builder.SqlParam.OfNull(), sql_builder.SqlParam.OfBool(true), sql_builder.SqlParam.OfInt(-42), sql_builder.SqlParam.OfFloat(3.25), sql_builder.SqlParam.OfText("hello"), sql_builder.SqlParam.OfBytes(raw)], DbLimits.Default())
+	let out = match converted {
+		.Ok(vs) => vs
+		.Err(e) => {
+			t.Fail("unexpected conversion error: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(out.Len(), values.Len(), "converted length matches")
+	t.Equal(out[0].IsNull(), true, "null preserved")
+	match out[1].AsBool() {
+		.Ok(b) => t.Equal(b, true, "bool preserved")
+		.Err(e) => t.Fail(e.ToString())
+	}
+	match out[2].AsInt() {
+		.Ok(n) => t.Equal(n, -42, "int preserved")
+		.Err(e) => t.Fail(e.ToString())
+	}
+	match out[3].AsFloat() {
+		.Ok(f) => t.Equal(f, 3.25, "float preserved")
+		.Err(e) => t.Fail(e.ToString())
+	}
+	match out[4].AsStr() {
+		.Ok(s) => t.Equal(s, "hello", "text preserved")
+		.Err(e) => t.Fail(e.ToString())
+	}
+	match out[5].AsBytes() {
+		.Ok(bs) => t.Equal(bs.Len(), 3, "bytes length preserved")
+		.Err(e) => t.Fail(e.ToString())
+	}
+	let pBack = out[4].ToSqlParam()
+	match DbValue.FromSqlParam(pBack).AsStr() {
+		.Ok(s) => t.Equal(s, "hello", "SqlParam round-trip")
+		.Err(e) => t.Fail(e.ToString())
+	}
+	t.Equal(DbDialect.Postgres.Name(), "postgres", "dialect name postgres")
+	t.Equal(DbDialect.Mysql.Name(), "mysql", "dialect name mysql")
+	t.Equal(DbDialect.Sqlite.Name(), "sqlite", "dialect name sqlite")
+}
+
+@Test
+fun TestRowAccessorsAndFallbackScan(t: ^testing.Test) {
+	let row = MakeSampleRow(7, "alice")
+	t.Equal(row.Len(), 6, "row len")
+	match row.Get(0) {
+		.Some(v) => {
+			match v.AsInt() {
+				.Ok(n) => t.Equal(n, 7, "Get(0)")
+				.Err(e) => t.Fail(e.ToString())
+			}
+		}
+		.None => t.Fail("expected value at index 0")
+	}
+	match row.Get(99) {
+		.Some(_) => t.Fail("expected None for out-of-bounds index")
+		.None => {}
+	}
+	match row.GetInt("id") {
+		.Ok(n) => t.Equal(n, 7, "GetInt")
+		.Err(e) => t.Fail(e.ToString())
+	}
+	match row.GetStr("name") {
+		.Ok(s) => t.Equal(s, "alice", "GetStr")
+		.Err(e) => t.Fail(e.ToString())
+	}
+	match row.GetFloat("score") {
+		.Ok(f) => t.Equal(f, 98.5, "GetFloat")
+		.Err(e) => t.Fail(e.ToString())
+	}
+	match row.GetBool("active") {
+		.Ok(b) => t.Equal(b, true, "GetBool")
+		.Err(e) => t.Fail(e.ToString())
+	}
+	t.Equal(row.IsNull("note"), true, "IsNull true for Null")
+	t.Equal(row.IsNull("name"), false, "IsNull false for Text")
+	t.Equal(row.IsNull("missing"), true, "IsNull true for missing column")
+	match row.GetBytes("raw") {
+		.Ok(bs) => {
+			t.Equal(bs.Len(), 3, "GetBytes len")
+			t.Equal(bs[2] as I64, 0xAB, "GetBytes byte")
+		}
+		.Err(e) => t.Fail(e.ToString())
+	}
+
+	// Struct-literal Row without colIndex must fall back to linear scan.
+	let literalRow = Row{
+		columns: MakeSampleColumns()
+		values: [DbValue.Int(11), DbValue.Text("bob")]
+	}
+	match literalRow.GetStr("name") {
+		.Ok(s) => t.Equal(s, "bob", "fallback linear scan GetStr")
+		.Err(e) => t.Fail(e.ToString())
+	}
+}
+
+@Test
+fun TestMysqlValueAndResultConversions(t: ^testing.Test) {
+	let maxI64: U64 = 9223372036854775807 as U64
+	let overflow: U64 = 9223372036854775808 as U64
+	let maxU64: U64 = 18446744073709551615 as U64
+
+	match MysqlValueToDb(mysql.MysqlValue.Uint(maxI64)).AsInt() {
+		.Ok(v) => t.Equal(v, 9223372036854775807, "Uint(I64::MAX) maps to Int")
+		.Err(e) => t.Fail(e.ToString())
+	}
+	match MysqlValueToDb(mysql.MysqlValue.Uint(overflow)).AsStr() {
+		.Ok(s) => t.Equal(s, "9223372036854775808", "Uint(I64::MAX+1) maps to Text")
+		.Err(e) => t.Fail(e.ToString())
+	}
+	match MysqlValueToDb(mysql.MysqlValue.Uint(maxU64)).AsStr() {
+		.Ok(s) => t.Equal(s, "18446744073709551615", "Uint(U64::MAX) maps to Text")
+		.Err(e) => t.Fail(e.ToString())
+	}
+
+	let col = mysql.ColumnDefinition41{
+		catalog: "def"
+		schema: "app"
+		table: "users"
+		orgTable: "users"
+		name: "id"
+		orgName: "id"
+		characterSet: 63u16
+		columnLength: 20u32
+		columnType: mysql.MYSQL_TYPE_LONGLONG
+		flags: 0u16
+		decimals: 0u8
+	}
+	let qr = mysql.QueryResult{
+		columns: [col]
+		rows: [mysql.MysqlRow.New([col], [mysql.MysqlValue.Int(99)])]
+	}
+	match ConvertMysqlResult(qr, DbLimits.Default()) {
+		.Ok(res) => {
+			t.Equal(res.columns[0].typeName, "bigint", "mysql typeName")
+			match res.rows[0].GetInt("id") {
+				.Ok(id) => t.Equal(id, 99, "converted mysql row value")
+				.Err(e) => t.Fail(e.ToString())
+			}
+		}
+		.Err(e) => t.Fail(e.ToString())
+	}
+
+	let execRes = ConvertMysqlExecResult(mysql.ExecResult{
+		affectedRows: 3u64
+		lastInsertId: 12u64
+		statusFlags: 0u16
+		warnings: 0u16
+		info: ""
+	})
+	t.Equal(execRes.rowsAffected, 3, "mysql exec rowsAffected")
+	t.Equal(execRes.lastInsertId, 12, "mysql exec lastInsertId")
+
+	let dupErr = MapMysqlError(mysql.MysqlError{ code: 1062u16; sqlState: "23000"; message: "Duplicate entry" })
+	t.Equal(dupErr.kind, DbErrorKind.Constraint, "1062 maps to Constraint")
+	t.Equal(dupErr.code, "1062", "mysql error code preserved")
+	let authErr = MapMysqlError(mysql.MysqlError{ code: 1045u16; sqlState: "28000"; message: "Access denied" })
+	t.Equal(authErr.kind, DbErrorKind.Auth, "1045 maps to Auth")
+	let connErr = MapMysqlError(mysql.MysqlError{ code: 2002u16; sqlState: "HY000"; message: "Can't connect" })
+	t.Equal(connErr.kind, DbErrorKind.Connect, "2002 maps to Connect")
+}
+
+@Test
+fun TestPgValueAndResultConversions(t: ^testing.Test) {
+	match PgValueToDb(.Json("{\"a\":1}")).AsStr() {
+		.Ok(s) => t.Equal(s, "{\"a\":1}", "PgValue.Json -> Text")
+		.Err(e) => t.Fail(e.ToString())
+	}
+	match PgValueToDb(.Timestamp("2026-12-23T12:00:00Z")).AsStr() {
+		.Ok(s) => t.Equal(s, "2026-12-23T12:00:00Z", "PgValue.Timestamp -> Text")
+		.Err(e) => t.Fail(e.ToString())
+	}
+	match PgValueToDb(.Numeric("12345.6789")).AsStr() {
+		.Ok(s) => t.Equal(s, "12345.6789", "PgValue.Numeric -> Text")
+		.Err(e) => t.Fail(e.ToString())
+	}
+	match PgValueToDb(.Uuid("550e8400-e29b-41d4-a716-446655440000")).AsStr() {
+		.Ok(s) => t.Equal(s, "550e8400-e29b-41d4-a716-446655440000", "PgValue.Uuid -> Text")
+		.Err(e) => t.Fail(e.ToString())
+	}
+	let arrVal = postgres.PgValue.Array([.Int(1), .Null, .Bool(true), .Text("a\"b\\c\n"), .Array([.Int(2), .Bool(false)])])
+	match PgValueToDb(arrVal).AsStr() {
+		.Ok(s) => t.Equal(s, "[1,null,true,\"a\\\"b\\\\c\\n\",[2,false]]", "PgValue.Array -> deterministic JSON")
+		.Err(e) => t.Fail(e.ToString())
+	}
+
+	let col = postgres.ColumnInfo{
+		name: "payload"
+		tableOid: 0i32
+		columnAttrNum: 1i16
+		typeOid: postgres.OID_JSONB
+		typeSize: -1i16
+		typeModifier: -1i32
+		formatCode: postgres.FORMAT_TEXT
+	}
+	let rawBytes: List[U8] = [b'{', b'"', b'k', b'"', b':', b'1', b'}']
+	let pgRow = postgres.PgRow.New([col], [.Some(rawBytes)])
+	let pgRes = postgres.QueryResult{
+		columns: [col]
+		rows: [pgRow]
+		commandTag: "SELECT 1"
+		rowsAffected: 1
+	}
+	match ConvertPgResult(pgRes, DbLimits.Default()) {
+		.Ok(qr) => {
+			t.Equal(qr.columns[0].typeName, "jsonb", "pg typeName jsonb")
+			match qr.rows[0].GetStr("payload") {
+				.Ok(s) => t.Equal(s, "{\"k\":1}", "converted pg jsonb row")
+				.Err(e) => t.Fail(e.ToString())
+			}
+		}
+		.Err(e) => t.Fail(e.ToString())
+	}
+
+	let uniq = MapPgError(postgres.PgError.Server("ERROR", "23505", "duplicate key", "", ""))
+	t.Equal(uniq.kind, DbErrorKind.Constraint, "23505 -> Constraint")
+	t.Equal(uniq.code, "23505", "SQLSTATE preserved")
+	let auth = MapPgError(postgres.PgError.Server("ERROR", "28P01", "bad password", "", ""))
+	t.Equal(auth.kind, DbErrorKind.Auth, "28P01 -> Auth")
+	let conn = MapPgError(postgres.PgError.Server("FATAL", "08006", "connection failure", "", ""))
+	t.Equal(conn.kind, DbErrorKind.Connect, "08006 -> Connect")
+	let tout = MapPgError(postgres.PgError.Server("ERROR", "57014", "statement timeout", "", ""))
+	t.Equal(tout.kind, DbErrorKind.Timeout, "57014 -> Timeout")
+}
+
+@Test
+fun TestQueryBuiltAndExecBuilt(t: ^testing.Test) {
+	let mock = MockDriver.New(.Postgres)
+	let db = mock.Database()
+	mock.PushResult(QueryResult{
+		columns: MakeSampleColumns()
+		rows: [MakeSampleRow(1, "lin")]
+		rowsAffected: 1
+	})
+	let sel = sql_builder.SelectBuilder.New().From("users").Columns(["id", "name"]).Where(sql_builder.Cond.EqInt("id", 1))
+	let built = match sel.Build(.Postgres) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail("sql_builder failed: " + e.ToString())
+			return
+		}
+	}
+	match db.QueryBuilt(built) {
+		.Ok(res) => {
+			t.Equal(res.rows.Len(), 1, "one row returned")
+			match res.rows[0].GetStr("name") {
+				.Ok(s) => t.Equal(s, "lin", "row name")
+				.Err(e) => t.Fail(e.ToString())
+			}
+		}
+		.Err(e) => t.Fail(e.ToString())
+	}
+
+	mock.PushExecResult(ExecResult{ rowsAffected: 1; lastInsertId: 42 })
+	let ins = sql_builder.InsertBuilder.New().Into("users").Columns(["name"]).Value([sql_builder.SqlParam.OfText("lin")])
+	let insBuilt = match ins.Build(.Postgres) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail("insert build failed: " + e.ToString())
+			return
+		}
+	}
+	match db.ExecBuilt(insBuilt) {
+		.Ok(er) => {
+			t.Equal(er.rowsAffected, 1, "exec rowsAffected")
+			t.Equal(er.lastInsertId, 42, "exec lastInsertId")
+		}
+		.Err(e) => t.Fail(e.ToString())
+	}
+	let sqls = mock.RecordedSqls()
+	t.Equal(sqls.Len(), 2, "two built SQLs recorded")
+	t.Equal(sqls[0].Contains("SELECT"), true, "recorded SELECT")
+	t.Equal(sqls[1].Contains("INSERT"), true, "recorded INSERT")
+	t.Equal(mock.ActiveConns(), 0, "connections returned")
+}
+
+@Test
+fun TestWithTxCommitRollbackPanicAndLockFree(t: ^testing.Test) {
+	// 1. Auto-commit + lock-free reentrant db.Query inside callback (P8).
+	let mock1 = MockDriver.New(.Postgres)
+	let db1 = mock1.Database()
+	let r1 = db1.WithTx((tx) => {
+		_ = try db1.Query("SELECT 99", [])
+		_ = try tx.Exec("INSERT INTO items VALUES ($1)", [DbValue.Int(1)])
+		try tx.Savepoint("sp1")
+		try tx.RollbackTo("sp1")
+		try tx.ReleaseSavepoint("sp1")
+		.Ok(.())
+	})
+	match r1 {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("WithTx commit failed: " + e.ToString())
+	}
+	let s1 = mock1.RecordedSqls()
+	t.Equal(s1[0], "BEGIN", "tx starts with BEGIN")
+	t.Equal(s1[s1.Len() - 1], "COMMIT", "tx ends with COMMIT")
+	t.Equal(mock1.ActiveConns(), 0, "no leaked conn after commit")
+
+	// 2. Callback error triggers automatic ROLLBACK.
+	let mock2 = MockDriver.New(.Postgres)
+	let db2 = mock2.Database()
+	let r2 = db2.WithTx((tx) => {
+		_ = try tx.Exec("UPDATE a SET x = 1", [])
+		.Err(DbError.Constraint("dup"))
+	})
+	match r2 {
+		.Ok(_) => t.Fail("expected WithTx error")
+		.Err(e) => t.Equal(e.kind, DbErrorKind.Constraint, "propagated error kind")
+	}
+	let s2 = mock2.RecordedSqls()
+	t.Equal(s2[s2.Len() - 1], "ROLLBACK", "err triggers ROLLBACK")
+	t.Equal(mock2.ActiveConns(), 0, "no leaked conn after error")
+
+	// 3. Callback panic triggers ROLLBACK and re-panics.
+	let mock3 = MockDriver.New(.Postgres)
+	let db3 = mock3.Database()
+	let panicked = recover {
+		_ = db3.WithTx((tx) => {
+			_ = tx.Exec("DELETE FROM a", [])
+			panic "boom"
+			.Ok(.())
+		})
+	}
+	match panicked {
+		.Ok(_) => t.Fail("expected panic to be re-thrown")
+		.Err(msg) => t.Equal(msg.Contains("boom"), true, "panic message preserved")
+	}
+	let s3 = mock3.RecordedSqls()
+	t.Equal(s3[s3.Len() - 1], "ROLLBACK", "panic triggers ROLLBACK")
+	t.Equal(mock3.ActiveConns(), 0, "no leaked conn after panic")
+}
+
+@Test
+fun TestTxPostCommitRollbackIsNoOp(t: ^testing.Test) {
+	let mock = MockDriver.New(.Mysql)
+	let conn = mock.Open()
+	match conn.Begin() {
+		.Ok(_) => {}
+		.Err(e) => t.Fail(e.ToString())
+	}
+	let tx = Tx.New(conn, DbLimits.Default())
+	match tx.Commit() {
+		.Ok(_) => {}
+		.Err(e) => t.Fail(e.ToString())
+	}
+	// Rollback after Commit must be a safe no-op and must not emit ROLLBACK.
+	match tx.Rollback() {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("post-commit rollback must be no-op: " + e.ToString())
+	}
+	let sqls = mock.RecordedSqls()
+	t.Equal(sqls.Len(), 2, "only BEGIN and COMMIT recorded")
+	t.Equal(sqls[1], "COMMIT", "no trailing ROLLBACK")
+	conn.Close()
+}
+
+@Test
+fun TestOpenMysqlAndPostgresConfigValidation(t: ^testing.Test) {
+	match Database.OpenMysql("not-a-dsn", 4, 2) {
+		.Ok(_) => t.Fail("expected invalid mysql DSN error")
+		.Err(e) => t.Equal(e.kind, DbErrorKind.InvalidConfig, "invalid mysql DSN -> InvalidConfig")
+	}
+	match Database.OpenMysql("mysql://u:p@127.0.0.1:3306/app", -1, 1) {
+		.Ok(_) => t.Fail("expected negative maxOpen error")
+		.Err(e) => t.Equal(e.kind, DbErrorKind.InvalidConfig, "negative maxOpen -> InvalidConfig")
+	}
+	match Database.OpenMysql("mysql://u:p@127.0.0.1:3306/app", 4, 2) {
+		.Ok(db) => t.Equal(db.Dialect().Name(), "mysql", "mysql dialect")
+		.Err(e) => t.Fail("valid mysql DSN failed: " + e.ToString())
+	}
+
+	match Database.OpenPostgres("http://bad", 4, 2) {
+		.Ok(_) => t.Fail("expected invalid pg URL error")
+		.Err(e) => t.Equal(e.kind, DbErrorKind.InvalidConfig, "invalid pg URL -> InvalidConfig")
+	}
+	match Database.OpenPostgres("postgres://u:p@127.0.0.1:5432/app", 4, -2) {
+		.Ok(_) => t.Fail("expected negative maxIdle error")
+		.Err(e) => t.Equal(e.kind, DbErrorKind.InvalidConfig, "negative maxIdle -> InvalidConfig")
+	}
+	match Database.OpenPostgres("postgres://u:p@127.0.0.1:5432/app", 4, 2) {
+		.Ok(db) => t.Equal(db.Dialect().Name(), "postgres", "postgres dialect")
+		.Err(e) => t.Fail("valid pg URL failed: " + e.ToString())
+	}
+}
+
+// ============================================================================
+// Layer 2 (Adversarial & Boundary Tests)
+// ============================================================================
+
+@Test
+fun TestSavepointValidationRejectsInjection(t: ^testing.Test) {
+	let mock = MockDriver.New(.Postgres)
+	let conn = mock.Open()
+	_ = conn.Begin()
+	let tx = Tx.New(conn, DbLimits.Default())
+
+	let badNames = ["", "1starts_with_digit", "a; DROP TABLE users", "sp-dash", "sp space", "sp'quote", "sp\nnewline", "a1234567890123456789012345678901234567890123456789012345678901234"]
+	var i: I64 = 0
+	for i < badNames.Len() {
+		match tx.Savepoint(badNames[i]) {
+			.Ok(_) => t.Fail("expected savepoint rejection for: " + badNames[i])
+			.Err(e) => t.Equal(e.kind, DbErrorKind.InvalidConfig, "rejected savepoint -> InvalidConfig")
+		}
+		i += 1
+	}
+
+	// Exact 64-byte boundary must succeed.
+	let ok64 = "_123456789012345678901234567890123456789012345678901234567890123"
+	t.Equal(ok64.Len(), 64, "exact 64 bytes")
+	match tx.Savepoint(ok64) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("64-byte savepoint should succeed: " + e.ToString())
+	}
+	match tx.ReleaseSavepoint(ok64) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("release savepoint should succeed: " + e.ToString())
+	}
+	conn.Close()
+}
+
+@Test
+fun TestLimitsAndClosedStatesAndTypeMismatch(t: ^testing.Test) {
+	let limits = DbLimits{ maxRows: 2; maxParams: 2; maxSqlBytes: 10 }
+	let mock = MockDriver.New(.Postgres)
+	let db = mock.DatabaseWithLimits(limits)
+
+	// SQL bytes boundary: 10 passes, 11 fails.
+	match db.Exec("1234567890", []) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("exact maxSqlBytes should pass: " + e.ToString())
+	}
+	match db.Exec("12345678901", []) {
+		.Ok(_) => t.Fail("maxSqlBytes+1 must fail")
+		.Err(e) => t.Equal(e.kind, DbErrorKind.LimitExceeded, "maxSqlBytes+1 -> LimitExceeded")
+	}
+
+	// Params boundary: 2 passes, 3 fails.
+	match db.Exec("SELECT 1", [.Int(1), .Int(2)]) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("exact maxParams should pass: " + e.ToString())
+	}
+	match db.Exec("SELECT 1", [.Int(1), .Int(2), .Int(3)]) {
+		.Ok(_) => t.Fail("maxParams+1 must fail")
+		.Err(e) => t.Equal(e.kind, DbErrorKind.LimitExceeded, "maxParams+1 -> LimitExceeded")
+	}
+
+	// Rows boundary: 2 passes, 3 fails.
+	let cols = [ColumnMeta.New("id", "int")]
+	mock.PushResult(QueryResult{
+		columns: cols
+		rows: [Row.New(cols, [.Int(1)]), Row.New(cols, [.Int(2)])]
+	})
+	match db.Query("SELECT id", []) {
+		.Ok(r) => t.Equal(r.rows.Len(), 2, "exact maxRows passes")
+		.Err(e) => t.Fail("exact maxRows should pass: " + e.ToString())
+	}
+	mock.PushResult(QueryResult{
+		columns: cols
+		rows: [Row.New(cols, [.Int(1)]), Row.New(cols, [.Int(2)]), Row.New(cols, [.Int(3)])]
+	})
+	match db.Query("SELECT id", []) {
+		.Ok(_) => t.Fail("maxRows+1 must fail")
+		.Err(e) => t.Equal(e.kind, DbErrorKind.LimitExceeded, "maxRows+1 -> LimitExceeded")
+	}
+
+	// TxClosed checks after Commit.
+	let conn = mock.Open()
+	_ = conn.Begin()
+	let tx = Tx.New(conn, DbLimits.Default())
+	_ = tx.Commit()
+	match tx.Query("SELECT 1", []) {
+		.Ok(_) => t.Fail("query after commit must fail")
+		.Err(e) => t.Equal(e.kind, DbErrorKind.TxClosed, "query after commit -> TxClosed")
+	}
+	match tx.Exec("DELETE FROM x", []) {
+		.Ok(_) => t.Fail("exec after commit must fail")
+		.Err(e) => t.Equal(e.kind, DbErrorKind.TxClosed, "exec after commit -> TxClosed")
+	}
+	match tx.Savepoint("sp2") {
+		.Ok(_) => t.Fail("savepoint after commit must fail")
+		.Err(e) => t.Equal(e.kind, DbErrorKind.TxClosed, "savepoint after commit -> TxClosed")
+	}
+	match tx.Commit() {
+		.Ok(_) => t.Fail("second commit must fail")
+		.Err(e) => t.Equal(e.kind, DbErrorKind.TxClosed, "second commit -> TxClosed")
+	}
+
+	// ConnClosed checks and idempotent Close.
+	conn.Close()
+	conn.Close()
+	match conn.QueryParams("SELECT 1", []) {
+		.Ok(_) => t.Fail("query on closed conn must fail")
+		.Err(e) => t.Equal(e.kind, DbErrorKind.ConnClosed, "closed conn -> ConnClosed")
+	}
+
+	// Row TypeMismatch & NotFound.
+	let row = MakeSampleRow(1, "alice")
+	match row.GetInt("name") {
+		.Ok(_) => t.Fail("expected TypeMismatch")
+		.Err(e) => t.Equal(e.kind, DbErrorKind.TypeMismatch, "GetInt on text -> TypeMismatch")
+	}
+	match row.GetStr("note") {
+		.Ok(_) => t.Fail("expected TypeMismatch on null")
+		.Err(e) => t.Equal(e.kind, DbErrorKind.TypeMismatch, "GetStr on null -> TypeMismatch")
+	}
+	match row.GetInt("does_not_exist") {
+		.Ok(_) => t.Fail("expected NotFound")
+		.Err(e) => t.Equal(e.kind, DbErrorKind.NotFound, "missing column -> NotFound")
+	}
+}
+
+// ============================================================================
+// Layer 3 (Large Result Set Stress)
+// ============================================================================
+
+@Test
+fun TestTenThousandRowsMappingAndSum(t: ^testing.Test) {
+	let cols = [ColumnMeta.New("id", "bigint"), ColumnMeta.New("name", "text")]
+	let colIndex = BuildColumnIndex(cols)
+	let count: I64 = 10000
+	let rows = List[Row].WithCapacity(count)
+	var i: I64 = 0
+	for i < count {
+		rows.Push(Row.NewWithIndex(cols, colIndex, [DbValue.Int(i), DbValue.Text("row")]))
+		i += 1
+	}
+	let mock = MockDriver.New(.Postgres)
+	mock.PushResult(QueryResult{ columns: cols; rows: rows; rowsAffected: count })
+	let db = mock.Database()
+	let qr = match db.Query("SELECT id, name FROM big", []) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(qr.rows.Len(), count, "10k rows returned")
+	var sum: I64 = 0
+	var r: I64 = 0
+	for r < qr.rows.Len() {
+		match qr.rows[r].GetInt("id") {
+			.Ok(v) => {
+				sum += v
+			}
+			.Err(e) => {
+				t.Fail(e.ToString())
+				return
+			}
+		}
+		r += 1
+	}
+	let expected = count * (count - 1) / 2
+	t.Equal(sum, expected, "sum conservation over 10k rows")
+	t.Equal(mock.ActiveConns(), 0, "no leaked connection")
+}

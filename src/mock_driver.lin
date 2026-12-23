@@ -1,0 +1,385 @@
+//! Deterministic thread-safe in-memory mock driver for offline testing and benchmarks.
+
+enum MockOutcome {
+	Result(QueryResult)
+	Exec(ExecResult)
+	Err(DbError)
+}
+
+struct MockState {
+	dialect: DbDialect
+	outcomes: List[MockOutcome]
+	head: I64
+	sqls: List[String]
+	params: List[List[DbValue]]
+	activeConns: I64
+	beginErr: ?DbError
+	commitErr: ?DbError
+	rollbackErr: ?DbError
+}
+
+/// Deterministic mock database driver recording executed SQL and serving queued outcomes.
+///
+/// Safe for concurrent use across goroutines via a capacity-1 `Channel[Bool]` semaphore.
+pub struct MockDriver {
+	state: ^MockState
+	lock: Channel[Bool]
+}
+
+struct MockConnState {
+	driver: ^MockState
+	driverLock: Channel[Bool]
+	closed: Bool
+	inTx: Bool
+}
+
+/// Connection handle acquired from a `MockDriver`.
+pub struct MockConn {
+	state: ^MockConnState
+	lock: Channel[Bool]
+}
+
+fun PopMockOutcome(st: ^MockState) -> ?MockOutcome {
+	let head = (*st).head
+	if head >= (*st).outcomes.Len() { return .None }
+	let item = (*st).outcomes[head]
+	let next = head + 1
+	if next >= (*st).outcomes.Len() {
+		(*st).outcomes.Clear()
+		(*st).head = 0
+	} else {
+		(*st).head = next
+	}
+	.Some(item)
+}
+
+fun CloneDbValues(src: List[DbValue]) -> List[DbValue] {
+	let n = src.Len()
+	let out = List[DbValue].WithCapacity(n)
+	var i: I64 = 0
+	for i < n {
+		out.Push(src[i])
+		i += 1
+	}
+	out
+}
+
+def MockConn: DbConn {
+	pub fun QueryParams(self, sql: String, params: List[DbValue]) -> QueryResult ! DbError {
+		let cLock = self.lock
+		AcquireLock(cLock)
+		defer {
+			ReleaseLock(cLock)
+		}
+		if (*self.state).closed {
+			return .Err(DbError.ConnClosed("db: mock connection is closed"))
+		}
+		let dLock = (*self.state).driverLock
+		let st = (*self.state).driver
+		AcquireLock(dLock)
+		(*st).sqls.Push(sql)
+		(*st).params.Push(CloneDbValues(params))
+		let next = PopMockOutcome(st)
+		ReleaseLock(dLock)
+		match next {
+			.Some(outcome) => {
+				match outcome {
+					.Result(qr) => .Ok(qr)
+					.Exec(er) => .Ok(QueryResult{ columns: []; rows: []; rowsAffected: er.rowsAffected })
+					.Err(e) => .Err(e)
+				}
+			}
+			.None => .Ok(QueryResult.Empty())
+		}
+	}
+
+	pub fun ExecParams(self, sql: String, params: List[DbValue]) -> ExecResult ! DbError {
+		let cLock = self.lock
+		AcquireLock(cLock)
+		defer {
+			ReleaseLock(cLock)
+		}
+		if (*self.state).closed {
+			return .Err(DbError.ConnClosed("db: mock connection is closed"))
+		}
+		let dLock = (*self.state).driverLock
+		let st = (*self.state).driver
+		AcquireLock(dLock)
+		(*st).sqls.Push(sql)
+		(*st).params.Push(CloneDbValues(params))
+		let next = PopMockOutcome(st)
+		ReleaseLock(dLock)
+		match next {
+			.Some(outcome) => {
+				match outcome {
+					.Exec(er) => .Ok(er)
+					.Result(qr) => .Ok(ExecResult{ rowsAffected: qr.rowsAffected; lastInsertId: 0 })
+					.Err(e) => .Err(e)
+				}
+			}
+			.None => .Ok(ExecResult{})
+		}
+	}
+
+	pub fun Begin(self) -> Unit ! DbError {
+		let cLock = self.lock
+		AcquireLock(cLock)
+		defer {
+			ReleaseLock(cLock)
+		}
+		if (*self.state).closed {
+			return .Err(DbError.ConnClosed("db: mock connection is closed"))
+		}
+		let dLock = (*self.state).driverLock
+		let st = (*self.state).driver
+		AcquireLock(dLock)
+		(*st).sqls.Push("BEGIN")
+		let err = (*st).beginErr
+		(*st).beginErr = .None
+		ReleaseLock(dLock)
+		match err {
+			.Some(e) => .Err(e)
+			.None => {
+				(*self.state).inTx = true
+				.Ok(.())
+			}
+		}
+	}
+
+	pub fun Commit(self) -> Unit ! DbError {
+		let cLock = self.lock
+		AcquireLock(cLock)
+		defer {
+			ReleaseLock(cLock)
+		}
+		if (*self.state).closed {
+			return .Err(DbError.ConnClosed("db: mock connection is closed"))
+		}
+		let dLock = (*self.state).driverLock
+		let st = (*self.state).driver
+		AcquireLock(dLock)
+		(*st).sqls.Push("COMMIT")
+		let err = (*st).commitErr
+		(*st).commitErr = .None
+		ReleaseLock(dLock)
+		(*self.state).inTx = false
+		match err {
+			.Some(e) => .Err(e)
+			.None => .Ok(.())
+		}
+	}
+
+	pub fun Rollback(self) -> Unit ! DbError {
+		let cLock = self.lock
+		AcquireLock(cLock)
+		defer {
+			ReleaseLock(cLock)
+		}
+		if (*self.state).closed {
+			return .Err(DbError.ConnClosed("db: mock connection is closed"))
+		}
+		let dLock = (*self.state).driverLock
+		let st = (*self.state).driver
+		AcquireLock(dLock)
+		(*st).sqls.Push("ROLLBACK")
+		let err = (*st).rollbackErr
+		(*st).rollbackErr = .None
+		ReleaseLock(dLock)
+		(*self.state).inTx = false
+		match err {
+			.Some(e) => .Err(e)
+			.None => .Ok(.())
+		}
+	}
+
+	pub fun Close(self) {
+		let cLock = self.lock
+		AcquireLock(cLock)
+		if (*self.state).closed {
+			ReleaseLock(cLock)
+			return
+		}
+		(*self.state).closed = true
+		let dLock = (*self.state).driverLock
+		let st = (*self.state).driver
+		ReleaseLock(cLock)
+		AcquireLock(dLock)
+		(*st).activeConns -= 1
+		ReleaseLock(dLock)
+	}
+}
+
+def MockDriver {
+	/// Creates a new empty `MockDriver` for `dialect`.
+	pub fun New(dialect: DbDialect) -> MockDriver {
+		let st = box MockState{
+			dialect: dialect
+			outcomes: []
+			head: 0
+			sqls: []
+			params: []
+			activeConns: 0
+			beginErr: .None
+			commitErr: .None
+			rollbackErr: .None
+		}
+		MockDriver{ state: st; lock: NewLock() }
+	}
+
+	/// Returns the configured SQL dialect.
+	pub fun Dialect(self) -> DbDialect {
+		(*self.state).dialect
+	}
+
+	/// Queues a `QueryResult` to be returned by the next query call.
+	pub fun PushResult(self, result: QueryResult) {
+		let lock = self.lock
+		AcquireLock(lock)
+		defer {
+			ReleaseLock(lock)
+		}
+		(*self.state).outcomes.Push(.Result(result))
+	}
+
+	/// Queues an `ExecResult` to be returned by the next exec call.
+	pub fun PushExecResult(self, result: ExecResult) {
+		let lock = self.lock
+		AcquireLock(lock)
+		defer {
+			ReleaseLock(lock)
+		}
+		(*self.state).outcomes.Push(.Exec(result))
+	}
+
+	/// Queues a `DbError` to be returned by the next query or exec call.
+	pub fun PushError(self, err: DbError) {
+		let lock = self.lock
+		AcquireLock(lock)
+		defer {
+			ReleaseLock(lock)
+		}
+		(*self.state).outcomes.Push(.Err(err))
+	}
+
+	/// Injects a one-shot error to be returned by the next `Begin` call.
+	pub fun PushBeginError(self, err: DbError) {
+		let lock = self.lock
+		AcquireLock(lock)
+		defer {
+			ReleaseLock(lock)
+		}
+		(*self.state).beginErr = .Some(err)
+	}
+
+	/// Injects a one-shot error to be returned by the next `Commit` call.
+	pub fun PushCommitError(self, err: DbError) {
+		let lock = self.lock
+		AcquireLock(lock)
+		defer {
+			ReleaseLock(lock)
+		}
+		(*self.state).commitErr = .Some(err)
+	}
+
+	/// Returns a snapshot copy of all SQL strings recorded so far.
+	pub fun RecordedSqls(self) -> List[String] {
+		let lock = self.lock
+		AcquireLock(lock)
+		defer {
+			ReleaseLock(lock)
+		}
+		let src = (*self.state).sqls
+		let n = src.Len()
+		let out = List[String].WithCapacity(n)
+		var i: I64 = 0
+		for i < n {
+			out.Push(src[i])
+			i += 1
+		}
+		out
+	}
+
+	/// Returns a snapshot copy of all parameter lists recorded for query/exec calls.
+	pub fun RecordedParams(self) -> List[List[DbValue]] {
+		let lock = self.lock
+		AcquireLock(lock)
+		defer {
+			ReleaseLock(lock)
+		}
+		let src = (*self.state).params
+		let n = src.Len()
+		let out = List[List[DbValue]].WithCapacity(n)
+		var i: I64 = 0
+		for i < n {
+			out.Push(CloneDbValues(src[i]))
+			i += 1
+		}
+		out
+	}
+
+	/// Returns the number of currently open connections acquired from this mock driver.
+	pub fun ActiveConns(self) -> I64 {
+		let lock = self.lock
+		AcquireLock(lock)
+		defer {
+			ReleaseLock(lock)
+		}
+		(*self.state).activeConns
+	}
+
+	/// Clears recorded SQL and parameter history (keeps queued outcomes and active connections).
+	pub fun ClearHistory(self) {
+		let lock = self.lock
+		AcquireLock(lock)
+		defer {
+			ReleaseLock(lock)
+		}
+		(*self.state).sqls.Clear()
+		(*self.state).params.Clear()
+	}
+
+	/// Opens a concrete `MockConn` backed by this driver.
+	pub fun Open(self) -> MockConn {
+		let lock = self.lock
+		AcquireLock(lock)
+		(*self.state).activeConns += 1
+		ReleaseLock(lock)
+		let cs = box MockConnState{
+			driver: self.state
+			driverLock: self.lock
+			closed: false
+			inTx: false
+		}
+		MockConn{ state: cs; lock: NewLock() }
+	}
+
+	/// Acquires a `dyn DbConn` backed by this driver.
+	pub fun Acquire(self) -> dyn DbConn ! DbError {
+		.Ok(self.Open())
+	}
+
+	/// Builds a `Database` handle backed by this mock driver using default limits.
+	pub fun Database(self) -> Database {
+		self.DatabaseWithLimits(DbLimits.Default())
+	}
+
+	/// Builds a `Database` handle backed by this mock driver with explicit limits.
+	pub fun DatabaseWithLimits(self, limits: DbLimits) -> Database {
+		let st = self.state
+		let dLock = self.lock
+		let dialect = (*st).dialect
+		let acquireFn: () -> dyn DbConn ! DbError = () => {
+			AcquireLock(dLock)
+			(*st).activeConns += 1
+			ReleaseLock(dLock)
+			let cs = box MockConnState{
+				driver: st
+				driverLock: dLock
+				closed: false
+				inTx: false
+			}
+			.Ok(MockConn{ state: cs; lock: NewLock() })
+		}
+		Database.FromDriver(dialect, "mock", acquireFn, limits)
+	}
+}

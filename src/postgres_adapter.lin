@@ -1,0 +1,216 @@
+//! Pure value, column, result, and error conversions between `db` and `lin-community/postgres`.
+
+import postgres
+
+const HEX_DIGITS: Slice[U8] = b"0123456789abcdef"
+
+/// Maps a PostgreSQL type OID to a readable type name.
+pub fun PgOidTypeName(typeOid: I32) -> String {
+	if typeOid == postgres.OID_BOOL { return "bool" }
+	if typeOid == postgres.OID_BYTEA { return "bytea" }
+	if typeOid == postgres.OID_INT2 { return "int2" }
+	if typeOid == postgres.OID_INT4 { return "int4" }
+	if typeOid == postgres.OID_INT8 { return "int8" }
+	if typeOid == postgres.OID_OID { return "oid" }
+	if typeOid == postgres.OID_FLOAT4 { return "float4" }
+	if typeOid == postgres.OID_FLOAT8 { return "float8" }
+	if typeOid == postgres.OID_TEXT { return "text" }
+	if typeOid == postgres.OID_VARCHAR { return "varchar" }
+	if typeOid == postgres.OID_BPCHAR { return "bpchar" }
+	if typeOid == postgres.OID_JSON { return "json" }
+	if typeOid == postgres.OID_JSONB { return "jsonb" }
+	if typeOid == postgres.OID_DATE { return "date" }
+	if typeOid == postgres.OID_TIME { return "time" }
+	if typeOid == postgres.OID_TIMESTAMP { return "timestamp" }
+	if typeOid == postgres.OID_TIMESTAMPTZ { return "timestamptz" }
+	if typeOid == postgres.OID_NUMERIC { return "numeric" }
+	if typeOid == postgres.OID_UUID { return "uuid" }
+	if typeOid == postgres.OID_BOOL_ARRAY { return "bool[]" }
+	if typeOid == postgres.OID_INT4_ARRAY { return "int4[]" }
+	if typeOid == postgres.OID_INT8_ARRAY { return "int8[]" }
+	if typeOid == postgres.OID_TEXT_ARRAY || typeOid == postgres.OID_VARCHAR_ARRAY {
+		return "text[]"
+	}
+	"unknown"
+}
+
+/// Appends a JSON-escaped quoted string to `sb`.
+fun AppendJsonString(sb: StringBuilder, s: String) {
+	sb.AppendByte(b'"')
+	let bytes = s.Bytes()
+	var i: I64 = 0
+	for i < bytes.Len() {
+		let b = bytes[i]
+		if b == b'"' {
+			sb.Append("\\\"")
+		} else if b == b'\\' {
+			sb.Append("\\\\")
+		} else if b == b'\n' {
+			sb.Append("\\n")
+		} else if b == b'\r' {
+			sb.Append("\\r")
+		} else if b == b'\t' {
+			sb.Append("\\t")
+		} else if b < 0x20u8 {
+			let v = b as I64
+			sb.Append("\\u00")
+			sb.AppendByte(HEX_DIGITS[v >> 4 & 0x0F])
+			sb.AppendByte(HEX_DIGITS[v & 0x0F])
+		} else {
+			sb.AppendByte(b)
+		}
+		i += 1
+	}
+	sb.AppendByte(b'"')
+}
+
+fun AppendPgValueJson(sb: StringBuilder, v: postgres.PgValue) {
+	match v {
+		.Null => sb.Append("null")
+		.Bool(b) => sb.Append(if b { "true" } else { "false" })
+		.Int(n) => sb.AppendI64(n)
+		.Float(f) => sb.Append(f.ToString())
+		.Text(s) => AppendJsonString(sb, s)
+		.Bytes(bs) => AppendJsonString(sb, postgres.EncodeByteaHex(bs))
+		.Json(j) => sb.Append(j)
+		.Timestamp(ts) => AppendJsonString(sb, ts)
+		.Numeric(num) => AppendJsonString(sb, num)
+		.Uuid(u) => AppendJsonString(sb, u)
+		.Array(items) => {
+			sb.AppendByte(b'[')
+			var i: I64 = 0
+			for i < items.Len() {
+				if i > 0 {
+					sb.AppendByte(b',')
+				}
+				AppendPgValueJson(sb, items[i])
+				i += 1
+			}
+			sb.AppendByte(b']')
+		}
+	}
+}
+
+/// Renders a `postgres.PgValue.Array` payload as deterministic JSON text.
+pub fun PgArrayToJson(items: List[postgres.PgValue]) -> String {
+	let sb = StringBuilder.WithCapacity(items.Len() * 8 + 2)
+	sb.AppendByte(b'[')
+	var i: I64 = 0
+	for i < items.Len() {
+		if i > 0 {
+			sb.AppendByte(b',')
+		}
+		AppendPgValueJson(sb, items[i])
+		i += 1
+	}
+	sb.AppendByte(b']')
+	sb.Build()
+}
+
+/// Converts a `DbValue` into a `postgres.PgValue`.
+pub fun DbValueToPg(v: DbValue) -> postgres.PgValue {
+	match v {
+		.Null => .Null
+		.Bool(b) => .Bool(b)
+		.Int(n) => .Int(n)
+		.Float(f) => .Float(f)
+		.Text(s) => .Text(s)
+		.Bytes(bs) => .Bytes(bs)
+	}
+}
+
+/// Converts a `postgres.PgValue` into a `DbValue`.
+///
+/// `Json`, `Timestamp`, `Numeric`, and `Uuid` map to `DbValue.Text`.
+/// `Array` maps to deterministic JSON text.
+pub fun PgValueToDb(v: postgres.PgValue) -> DbValue {
+	match v {
+		.Null => .Null
+		.Bool(b) => .Bool(b)
+		.Int(n) => .Int(n)
+		.Float(f) => .Float(f)
+		.Text(s) => .Text(s)
+		.Bytes(bs) => .Bytes(bs)
+		.Json(j) => .Text(j)
+		.Timestamp(ts) => .Text(ts)
+		.Numeric(num) => .Text(num)
+		.Uuid(u) => .Text(u)
+		.Array(items) => .Text(PgArrayToJson(items))
+	}
+}
+
+/// Pre-allocates and converts `List[DbValue]` into `List[postgres.PgValue]`.
+pub fun ConvertPgParams(params: List[DbValue]) -> List[postgres.PgValue] {
+	let n = params.Len()
+	let out = List[postgres.PgValue].WithCapacity(n)
+	var i: I64 = 0
+	for i < n {
+		out.Push(DbValueToPg(params[i]))
+		i += 1
+	}
+	out
+}
+
+/// Converts a `postgres.QueryResult` into a unified `QueryResult`, sharing one column index across rows.
+pub fun ConvertPgResult(res: postgres.QueryResult, limits: DbLimits) -> QueryResult ! DbError {
+	let rowCount = res.rows.Len()
+	try CheckRowCount(rowCount, limits)
+	let colCount = res.columns.Len()
+	let cols = List[ColumnMeta].WithCapacity(colCount)
+	var ci: I64 = 0
+	for ci < colCount {
+		let c = res.columns[ci]
+		cols.Push(ColumnMeta{ name: c.name; typeName: PgOidTypeName(c.typeOid) })
+		ci += 1
+	}
+	let colIndex = BuildColumnIndex(cols)
+	let rows = List[Row].WithCapacity(rowCount)
+	var ri: I64 = 0
+	for ri < rowCount {
+		let srcRow = res.rows[ri]
+		let vn = srcRow.Len()
+		let vals = List[DbValue].WithCapacity(vn)
+		var vi: I64 = 0
+		for vi < vn {
+			let pv = match srcRow.GetValue(vi) {
+				.Ok(val) => val
+				.Err(e) => return .Err(DbError.TypeMismatch(e))
+			}
+			vals.Push(PgValueToDb(pv))
+			vi += 1
+		}
+		rows.Push(Row.NewWithIndex(cols, colIndex, vals))
+		ri += 1
+	}
+	.Ok(QueryResult{ columns: cols; rows: rows; rowsAffected: res.rowsAffected })
+}
+
+/// Converts a `postgres.QueryResult` returned by an exec command into an `ExecResult`.
+pub fun ConvertPgExecResult(res: postgres.QueryResult) -> ExecResult {
+	ExecResult{ rowsAffected: res.rowsAffected; lastInsertId: 0 }
+}
+
+/// Maps a `postgres.PgError` into a structured `DbError` using SQLSTATE classes.
+pub fun MapPgError(err: postgres.PgError) -> DbError {
+	let code = err.code
+	let kind = if code.StartsWith("23") {
+		DbErrorKind.Constraint
+	} else if code.StartsWith("28") {
+		DbErrorKind.Auth
+	} else if code.StartsWith("08") {
+		DbErrorKind.Connect
+	} else if code == "57014" {
+		DbErrorKind.Timeout
+	} else if err.isServerError {
+		DbErrorKind.Query
+	} else if err.message.Contains("closed") {
+		DbErrorKind.ConnClosed
+	} else if err.message.Contains("timeout") || err.message.Contains("timed out") {
+		DbErrorKind.Timeout
+	} else if err.message.Contains("connect") {
+		DbErrorKind.Connect
+	} else {
+		DbErrorKind.Query
+	}
+	DbError{ kind: kind; code: code; message: err.ToString() }
+}

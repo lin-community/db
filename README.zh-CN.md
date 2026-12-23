@@ -1,0 +1,102 @@
+# db
+
+纯 Lin 实现的统一数据库抽象层，对标 Go `database/sql` 与 Java JDBC-lite，面向 [Lin](https://github.com/linlang-dev/lin) `>=0.20.0`。
+
+## 核心能力
+
+- **统一值与结果类型**：提供 `DbDialect`、`DbValue`（`Null`/`Bool`/`Int`/`Float`/`Text`/`Bytes`）、`ColumnMeta`、`Row`（内置 O(1) 列名索引，同时兼容空索引结构体字面量的线性回退）、`QueryResult`、`ExecResult` 与分配前安全预算 `DbLimits`。
+- **结构化错误体系**：`DbErrorKind` 覆盖 `Connect`、`Auth`、`Query`、`Constraint`、`NotFound`、`TxClosed`、`ConnClosed`、`TypeMismatch`、`Timeout`、`LimitExceeded`、`InvalidConfig` 与 `Io`，`DbError` 保留底层驱动错误码或 SQLSTATE。
+- **统一的 `DbConn` Trait**：所有方法统一采用 `self` 接收者（禁用 `var self`），具体实现将可变状态放入堆箱 `^T` 并配合容量为 1 的 `Channel[Bool]` 信号量保护。
+- **事务与保存点（`Tx`）**：支持 `Query`、`Exec`、`QueryBuilt`、`ExecBuilt`、`Savepoint`、`ReleaseSavepoint`、`RollbackTo`、`Commit` 与 `Rollback`。`Commit` 后再调用 `Rollback` 为安全 no-op；保存点名称严格校验 `[A-Za-z_][A-Za-z0-9_]{0,63}` 以防 SQL 注入。
+- **高层 `Database` 句柄**：提供 `OpenMysql`、`OpenPostgres`、`FromDriver`、`Query`、`Exec`、`QueryBuilt`、`ExecBuilt` 与 `WithTx`（`.Ok` 自动提交，`.Err` 或 panic 经 `recover` 捕获后自动回滚并重抛，用户回调全程在锁外执行）。
+- **驱动与构建器适配**：
+  - `lin-community/sql-builder`：预分配转换 `sql_builder.BuiltSql` 与 `SqlParam`。
+  - `lin-community/mysql`：封装 `MysqlPool`；`MysqlValue.Uint` 在 `<= I64::MAX` 时转为 `DbValue.Int`，超界时转为十进制 `DbValue.Text` 保留完整精度。
+  - `lin-community/postgres`：封装 `PgPool`；`PgValue.Json`/`Timestamp`/`Numeric`/`Uuid` 转为 `DbValue.Text`，`PgValue.Array` 转为确定性 JSON 文本。
+- **内置 `MockDriver`**：线程安全的确定性内存模拟驱动，支持 100% 离线单元测试、并发 `--race` 验证与基准测试。
+
+## 安装
+
+在 `lin.toml` 中添加依赖：
+
+```toml
+[dependencies]
+"lin-community/db" = ">=0.1.0"
+```
+
+## 快速上手
+
+```lin
+import db
+import sql_builder
+
+fun Example() -> Unit ! db.DbError {
+	let mock = db.MockDriver.New(.Postgres)
+	let connDb = mock.Database()
+
+	mock.PushResult(db.QueryResult{
+		columns: [db.ColumnMeta.New("id", "bigint"), db.ColumnMeta.New("name", "text")]
+		rows: [db.Row.New(
+			[db.ColumnMeta.New("id", "bigint"), db.ColumnMeta.New("name", "text")],
+			[db.DbValue.Int(1), db.DbValue.Text("alice")],
+		)]
+		rowsAffected: 1
+	})
+
+	let built = match sql_builder.SelectBuilder.New()
+		.From("users")
+		.Columns(["id", "name"])
+		.Where(sql_builder.Cond.EqInt("id", 1))
+		.Build(.Postgres) {
+		.Ok(b) => b
+		.Err(e) => return .Err(db.DbError.Query(e.ToString()))
+	}
+
+	let res = try connDb.QueryBuilt(built)
+	let _name = try res.rows[0].GetStr("name")
+
+	try connDb.WithTx((tx) => {
+		_ = try tx.Exec("UPDATE users SET name = $1 WHERE id = $2", [.Text("bob"), .Int(1)])
+		try tx.Savepoint("sp_update")
+		try tx.ReleaseSavepoint("sp_update")
+		.Ok(.())
+	})
+	.Ok(.())
+}
+```
+
+## 连接真实数据库池
+
+```lin
+import db
+
+// MySQL（需支持 HAS_NET 的目标平台）
+let mysqlDb = try db.Database.OpenMysql("mysql://user:pass@127.0.0.1:3306/app", 8, 4)
+
+// PostgreSQL（需支持 HAS_NET 的目标平台）
+let pgDb = try db.Database.OpenPostgres("postgres://user:pass@127.0.0.1:5432/app", 8, 4)
+```
+
+## 性能基线（Performance Baselines）
+
+在 `Lin 0.20.2`（`aarch64-macos`，无并发争抢）下执行 `lin bench . --samples 5 --time 200ms` 实测结果：
+
+| 基准用例 | 中位数 (Median) | 均值 (Mean) | B/op | allocs/op |
+|---|---:|---:|---:|---:|
+| `BenchConvertParams100` | `20.4 us` | `20.1 us` | `2.7 KB` | `2` |
+| `BenchRowLookupByName1k` | `841.4 us` | `863.6 us` | `0 B` | `0` |
+| `BenchQueryBuiltMock100Rows` | `30.6 us` | `30.3 us` | `309 B` | `8` |
+| `BenchWithTxCommit` | `30.5 us` | `32.0 us` | `444 B` | `11` |
+
+说明：`BenchRowLookupByName1k` 执行 1,000 次 O(1) `Map[String, I64]` 按名查找且实现零堆分配；耗时主要受 `Lin 0.20.2` 字符串键哈希查找开销影响。
+
+## 已知限制（Known Limitations）
+
+- 不包含跨连接池分布式事务（XA / 2PC）。
+- 为保持纯 Lin 属性（`pure=True`）及跨平台零 `.dll`/`.so` 依赖，本包不硬依赖基于 FFI 的 `lin-community/sqlite`；SQLite 适配应由独立桥接包或示例提供。
+- 不包含 ORM 实体映射、代码生成或迁移执行器。
+- `Row.GetInt`/`GetStr`/`GetBool`/`GetFloat`/`GetBytes` 采用严格类型匹配，遇到类型不符或 `NULL` 时返回 `DbErrorKind.TypeMismatch`，不做隐式转换。
+
+## 许可证
+
+本项目基于 [Apache License, Version 2.0](LICENSE) 开源。

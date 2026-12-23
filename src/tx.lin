@@ -1,0 +1,200 @@
+//! Transaction handle (`Tx`) supporting savepoints, commit, and idempotent rollback.
+
+import sql_builder
+
+struct TxState {
+	conn: dyn DbConn
+	limits: DbLimits
+	closed: Bool
+	committed: Bool
+	rolledBack: Bool
+}
+
+/// Active database transaction backed by boxed state and a `Channel[Bool](1)` lock.
+///
+/// After `Commit`, calling `Rollback` is a safe no-op. Any query, exec, savepoint,
+/// or second commit after the transaction is closed returns `DbErrorKind.TxClosed`.
+pub struct Tx {
+	state: ^TxState
+	lock: Channel[Bool]
+}
+
+def Tx {
+	/// Wraps an already-begun `DbConn` into a `Tx` handle.
+	pub fun New(conn: dyn DbConn, limits: DbLimits) -> Tx {
+		let st = box TxState{
+			conn: conn
+			limits: limits
+			closed: false
+			committed: false
+			rolledBack: false
+		}
+		Tx{ state: st; lock: NewLock() }
+	}
+
+	/// Returns `true` if this transaction has been closed (committed, rolled back, or finalized).
+	pub fun IsClosed(self) -> Bool {
+		let lock = self.lock
+		AcquireLock(lock)
+		defer {
+			ReleaseLock(lock)
+		}
+		(*self.state).closed
+	}
+
+	/// Returns `true` if this transaction has been successfully committed.
+	fun IsCommitted(self) -> Bool {
+		let lock = self.lock
+		AcquireLock(lock)
+		defer {
+			ReleaseLock(lock)
+		}
+		(*self.state).committed
+	}
+
+	/// Returns `true` if this transaction has been rolled back.
+	fun IsRolledBack(self) -> Bool {
+		let lock = self.lock
+		AcquireLock(lock)
+		defer {
+			ReleaseLock(lock)
+		}
+		(*self.state).rolledBack
+	}
+
+	/// Executes a parameterized query within this transaction.
+	pub fun Query(self, sql: String, params: List[DbValue]) -> QueryResult ! DbError {
+		let limits = (*self.state).limits
+		try CheckSqlAndParams(sql, params.Len(), limits)
+		let lock = self.lock
+		AcquireLock(lock)
+		defer {
+			ReleaseLock(lock)
+		}
+		if (*self.state).closed {
+			return .Err(DbError.TxClosed("db: transaction is closed"))
+		}
+		let res = try (*self.state).conn.QueryParams(sql, params)
+		try CheckRowCount(res.rows.Len(), limits)
+		.Ok(res)
+	}
+
+	/// Executes a parameterized non-query statement within this transaction.
+	pub fun Exec(self, sql: String, params: List[DbValue]) -> ExecResult ! DbError {
+		let limits = (*self.state).limits
+		try CheckSqlAndParams(sql, params.Len(), limits)
+		let lock = self.lock
+		AcquireLock(lock)
+		defer {
+			ReleaseLock(lock)
+		}
+		if (*self.state).closed {
+			return .Err(DbError.TxClosed("db: transaction is closed"))
+		}
+		(*self.state).conn.ExecParams(sql, params)
+	}
+
+	/// Executes a `sql_builder.BuiltSql` query within this transaction.
+	pub fun QueryBuilt(self, built: sql_builder.BuiltSql) -> QueryResult ! DbError {
+		let limits = (*self.state).limits
+		try CheckSqlAndParams(built.sql, built.params.Len(), limits)
+		let params = try ConvertSqlParams(built.params, limits)
+		self.Query(built.sql, params)
+	}
+
+	/// Executes a `sql_builder.BuiltSql` command within this transaction.
+	pub fun ExecBuilt(self, built: sql_builder.BuiltSql) -> ExecResult ! DbError {
+		let limits = (*self.state).limits
+		try CheckSqlAndParams(built.sql, built.params.Len(), limits)
+		let params = try ConvertSqlParams(built.params, limits)
+		self.Exec(built.sql, params)
+	}
+
+	/// Creates a savepoint with a strictly validated ASCII identifier name.
+	pub fun Savepoint(self, name: String) -> Unit ! DbError {
+		try ValidateSavepointName(name)
+		let lock = self.lock
+		AcquireLock(lock)
+		defer {
+			ReleaseLock(lock)
+		}
+		if (*self.state).closed {
+			return .Err(DbError.TxClosed("db: transaction is closed"))
+		}
+		_ = try (*self.state).conn.ExecParams("SAVEPOINT " + name, [])
+		.Ok(.())
+	}
+
+	/// Releases an existing savepoint with a strictly validated ASCII identifier name.
+	pub fun ReleaseSavepoint(self, name: String) -> Unit ! DbError {
+		try ValidateSavepointName(name)
+		let lock = self.lock
+		AcquireLock(lock)
+		defer {
+			ReleaseLock(lock)
+		}
+		if (*self.state).closed {
+			return .Err(DbError.TxClosed("db: transaction is closed"))
+		}
+		_ = try (*self.state).conn.ExecParams("RELEASE SAVEPOINT " + name, [])
+		.Ok(.())
+	}
+
+	/// Rolls back the transaction to an existing savepoint with a strictly validated name.
+	pub fun RollbackTo(self, name: String) -> Unit ! DbError {
+		try ValidateSavepointName(name)
+		let lock = self.lock
+		AcquireLock(lock)
+		defer {
+			ReleaseLock(lock)
+		}
+		if (*self.state).closed {
+			return .Err(DbError.TxClosed("db: transaction is closed"))
+		}
+		_ = try (*self.state).conn.ExecParams("ROLLBACK TO SAVEPOINT " + name, [])
+		.Ok(.())
+	}
+
+	/// Commits the transaction. Calling `Commit` on a closed transaction returns `TxClosed`.
+	pub fun Commit(self) -> Unit ! DbError {
+		let lock = self.lock
+		AcquireLock(lock)
+		defer {
+			ReleaseLock(lock)
+		}
+		let st = self.state
+		if (*st).closed { return .Err(DbError.TxClosed("db: transaction is closed")) }
+		try (*st).conn.Commit()
+		(*st).closed = true
+		(*st).committed = true
+		.Ok(.())
+	}
+
+	/// Rolls back the transaction.
+	///
+	/// Calling `Rollback` after a successful `Commit` or prior `Rollback` is a safe no-op.
+	pub fun Rollback(self) -> Unit ! DbError {
+		let lock = self.lock
+		AcquireLock(lock)
+		defer {
+			ReleaseLock(lock)
+		}
+		let st = self.state
+		if (*st).committed || (*st).rolledBack { return .Ok(.()) }
+		if (*st).closed { return .Err(DbError.TxClosed("db: transaction is closed")) }
+		let res = (*st).conn.Rollback()
+		(*st).closed = true
+		(*st).rolledBack = true
+		res
+	}
+
+	/// Marks the transaction closed and closes the underlying connection handle.
+	fun FinalizeClose(self) {
+		let lock = self.lock
+		AcquireLock(lock)
+		let conn = (*self.state).conn
+		(*self.state).closed = true
+		ReleaseLock(lock)
+		conn.Close()
+	}
+}

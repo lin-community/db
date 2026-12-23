@@ -1,0 +1,107 @@
+//! Performance benchmarks for `lin-community/db` (Layer 4).
+
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+import sql_builder
+
+fun MakeBenchSqlParams100() -> List[sql_builder.SqlParam] {
+	let out = List[sql_builder.SqlParam].WithCapacity(100)
+	var i: I64 = 0
+	for i < 100 {
+		if i % 5 == 0 {
+			out.Push(.Null)
+		} else if i % 5 == 1 {
+			out.Push(.Bool(i % 2 == 0))
+		} else if i % 5 == 2 {
+			out.Push(.Int(i * 7))
+		} else if i % 5 == 3 {
+			out.Push(.Float(i as F64 * 0.5))
+		} else {
+			out.Push(.Text("param"))
+		}
+		i += 1
+	}
+	out
+}
+
+fun MakeBenchQueryResult(rowCount: I64) -> QueryResult {
+	let cols = [ColumnMeta.New("id", "bigint"), ColumnMeta.New("name", "text"), ColumnMeta.New("score", "double"), ColumnMeta.New("active", "bool")]
+	let colIndex = BuildColumnIndex(cols)
+	let rows = List[Row].WithCapacity(rowCount)
+	var i: I64 = 0
+	for i < rowCount {
+		rows.Push(Row.NewWithIndex(cols, colIndex, [DbValue.Int(i), DbValue.Text("user"), DbValue.Float(99.5), DbValue.Bool(i % 2 == 0)]))
+		i += 1
+	}
+	QueryResult{ columns: cols; rows: rows; rowsAffected: rowCount }
+}
+
+@Bench
+fun BenchConvertParams100(b: ^testing.Bench) {
+	let params = MakeBenchSqlParams100()
+	let limits = DbLimits.Default()
+	b.Iter(() => {
+		match ConvertSqlParams(params, limits) {
+			.Ok(vs) => b.Keep(vs.Len())
+			.Err(_) => b.Keep(-1)
+		}
+	})
+}
+
+@Bench
+fun BenchRowLookupByName1k(b: ^testing.Bench) {
+	let cols = [ColumnMeta.New("c0", "int"), ColumnMeta.New("c1", "text"), ColumnMeta.New("c2", "int"), ColumnMeta.New("c3", "text"), ColumnMeta.New("c4", "int"), ColumnMeta.New("c5", "text"), ColumnMeta.New("c6", "int"), ColumnMeta.New("c7", "text")]
+	let row = Row.New(cols, [.Int(0), .Text("a"), .Int(2), .Text("b"), .Int(4), .Text("c"), .Int(6), .Text("d")])
+	let names: List[String] = ["c0", "c2", "c4", "c6"]
+	b.Iter(() => {
+		var acc: I64 = 0
+		var j: I64 = 0
+		for j < 1000 {
+			match row.GetInt(names[j % 4]) {
+				.Ok(v) => {
+					acc += v
+				}
+				.Err(_) => {}
+			}
+			j += 1
+		}
+		b.Keep(acc)
+	})
+}
+
+@Bench
+fun BenchQueryBuiltMock100Rows(b: ^testing.Bench) {
+	let mock = MockDriver.New(.Postgres)
+	let db = mock.Database()
+	let built = match sql_builder.SelectBuilder.New().From("users").Columns(["id", "name", "score", "active"]).Where(sql_builder.Cond.EqInt("active", 1)).Build(.Postgres) {
+		.Ok(q) => q
+		.Err(_) => sql_builder.BuiltSql{ sql: "SELECT 1"; params: [] }
+	}
+	let qr = MakeBenchQueryResult(100)
+	b.Iter(() => {
+		mock.ClearHistory()
+		mock.PushResult(qr)
+		match db.QueryBuilt(built) {
+			.Ok(res) => b.Keep(res.rows.Len())
+			.Err(_) => b.Keep(-1)
+		}
+	})
+}
+
+@Bench
+fun BenchWithTxCommit(b: ^testing.Bench) {
+	let mock = MockDriver.New(.Postgres)
+	let db = mock.Database()
+	b.Iter(() => {
+		mock.ClearHistory()
+		let res = db.WithTx((tx) => {
+			_ = try tx.Exec("UPDATE t SET v = $1", [DbValue.Int(1)])
+			.Ok(.())
+		})
+		match res {
+			.Ok(_) => b.Keep(1)
+			.Err(_) => b.Keep(0)
+		}
+	})
+}

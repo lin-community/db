@@ -1,0 +1,371 @@
+//! Unified SQL dialect, value types, column metadata, rows, results, and pre-alloc limits.
+
+import sql_builder
+
+/// Supported SQL dialect identifiers aligned with `sql_builder.Dialect`.
+pub enum DbDialect {
+	Postgres
+	Mysql
+	Sqlite
+}
+
+def DbDialect: ToString {
+	pub fun ToString(self) -> String {
+		self.Name()
+	}
+}
+
+def DbDialect {
+	/// Returns the canonical lowercase dialect name.
+	pub fun Name(self) -> String {
+		match self {
+			.Postgres => "postgres"
+			.Mysql => "mysql"
+			.Sqlite => "sqlite"
+		}
+	}
+
+	/// Converts this dialect to `sql_builder.Dialect`.
+	pub fun ToSqlBuilder(self) -> sql_builder.Dialect {
+		match self {
+			.Postgres => .Postgres
+			.Mysql => .Mysql
+			.Sqlite => .Sqlite
+		}
+	}
+
+	/// Converts a `sql_builder.Dialect` to `DbDialect`.
+	pub fun FromSqlBuilder(d: sql_builder.Dialect) -> DbDialect {
+		match d {
+			.Postgres => .Postgres
+			.Mysql => .Mysql
+			.Sqlite => .Sqlite
+		}
+	}
+}
+
+/// Unified SQL parameter and column value across all drivers.
+pub enum DbValue {
+	Null
+	Bool(Bool)
+	Int(I64)
+	Float(F64)
+	Text(String)
+	Bytes(List[U8])
+}
+
+def DbValue {
+	/// Returns `true` if this value is SQL `NULL`.
+	pub fun IsNull(self) -> Bool {
+		match self {
+			.Null => true
+			_ => false
+		}
+	}
+
+	/// Returns a human-readable type name for diagnostics.
+	pub fun TypeName(self) -> String {
+		match self {
+			.Null => "null"
+			.Bool(_) => "bool"
+			.Int(_) => "int"
+			.Float(_) => "float"
+			.Text(_) => "text"
+			.Bytes(_) => "bytes"
+		}
+	}
+
+	/// Converts a `sql_builder.SqlParam` into a `DbValue`.
+	pub fun FromSqlParam(p: sql_builder.SqlParam) -> DbValue {
+		match p {
+			.Null => .Null
+			.Bool(b) => .Bool(b)
+			.Int(v) => .Int(v)
+			.Float(f) => .Float(f)
+			.Text(s) => .Text(s)
+			.Bytes(bs) => .Bytes(bs)
+		}
+	}
+
+	/// Converts this `DbValue` into a `sql_builder.SqlParam`.
+	pub fun ToSqlParam(self) -> sql_builder.SqlParam {
+		match self {
+			.Null => .Null
+			.Bool(b) => .Bool(b)
+			.Int(v) => .Int(v)
+			.Float(f) => .Float(f)
+			.Text(s) => .Text(s)
+			.Bytes(bs) => .Bytes(bs)
+		}
+	}
+
+	/// Extracts an `I64`, returning `.TypeMismatch` for any other variant (including `Null`).
+	pub fun AsInt(self) -> I64 ! DbError {
+		match self {
+			.Int(v) => .Ok(v)
+			_ => .Err(DbError.TypeMismatch("db: expected int, got " + self.TypeName()))
+		}
+	}
+
+	/// Extracts a `String`, returning `.TypeMismatch` for any other variant (including `Null`).
+	pub fun AsStr(self) -> String ! DbError {
+		match self {
+			.Text(s) => .Ok(s)
+			_ => .Err(DbError.TypeMismatch("db: expected text, got " + self.TypeName()))
+		}
+	}
+
+	/// Extracts a `Bool`, returning `.TypeMismatch` for any other variant (including `Null`).
+	pub fun AsBool(self) -> Bool ! DbError {
+		match self {
+			.Bool(b) => .Ok(b)
+			_ => .Err(DbError.TypeMismatch("db: expected bool, got " + self.TypeName()))
+		}
+	}
+
+	/// Extracts an `F64`, returning `.TypeMismatch` for any other variant (including `Null`).
+	pub fun AsFloat(self) -> F64 ! DbError {
+		match self {
+			.Float(f) => .Ok(f)
+			_ => .Err(DbError.TypeMismatch("db: expected float, got " + self.TypeName()))
+		}
+	}
+
+	/// Extracts raw bytes, returning `.TypeMismatch` for any other variant (including `Null`).
+	pub fun AsBytes(self) -> List[U8] ! DbError {
+		match self {
+			.Bytes(bs) => .Ok(bs)
+			_ => .Err(DbError.TypeMismatch("db: expected bytes, got " + self.TypeName()))
+		}
+	}
+}
+
+/// Column metadata describing a single column in a `QueryResult` or `Row`.
+pub struct ColumnMeta {
+	pub name: String
+	pub typeName: String = ""
+}
+
+def ColumnMeta {
+	/// Constructs a `ColumnMeta` with a name and optional type name.
+	pub fun New(name: String, typeName: String) -> ColumnMeta {
+		ColumnMeta{ name: name; typeName: typeName }
+	}
+}
+
+/// Builds an O(1) first-occurrence column-name lookup map for `columns`.
+pub fun BuildColumnIndex(columns: List[ColumnMeta]) -> Map[String, I64] {
+	let idx = Map[String, I64].New()
+	var i: I64 = 0
+	for i < columns.Len() {
+		let name = columns[i].name
+		if !idx.Has(name) {
+			idx.Set(name, i)
+		}
+		i += 1
+	}
+	idx
+}
+
+/// A single row of typed database values with index and O(1) name lookup.
+pub struct Row {
+	pub columns: List[ColumnMeta]
+	pub values: List[DbValue]
+	/// Internal column-name lookup map kept public for struct-literal construction compatibility.
+	pub colIndex: Map[String, I64] = [:]
+}
+
+def Row {
+	/// Constructs a `Row` with a prebuilt column-name lookup index.
+	pub fun New(columns: List[ColumnMeta], values: List[DbValue]) -> Row {
+		Row{
+			columns: columns
+			values: values
+			colIndex: BuildColumnIndex(columns)
+		}
+	}
+
+	/// Constructs a `Row` reusing a shared column-name lookup index across a result set.
+	pub fun NewWithIndex(columns: List[ColumnMeta], colIndex: Map[String, I64], values: List[DbValue]) -> Row {
+		Row{ columns: columns; values: values; colIndex: colIndex }
+	}
+
+	/// Returns the number of values in this row.
+	pub fun Len(self) -> I64 {
+		self.values.Len()
+	}
+
+	/// Finds the zero-based column index matching `name`.
+	///
+	/// Uses `colIndex` when populated (O(1)) and falls back to a linear scan for
+	/// rows built with struct literals that leave `colIndex` empty.
+	pub fun ColumnIndex(self, name: String) -> ?I64 {
+		if self.colIndex.Len() > 0 { return self.colIndex.Get(name) }
+		var i: I64 = 0
+		for i < self.columns.Len() {
+			if self.columns[i].name == name { return .Some(i) }
+			i += 1
+		}
+		.None
+	}
+
+	/// Returns the value at column index `idx`, or `.None` if out of bounds.
+	pub fun Get(self, idx: I64) -> ?DbValue {
+		if idx < 0 || idx >= self.values.Len() { return .None }
+		.Some(self.values[idx])
+	}
+
+	/// Returns the value for column `name`, or `.None` if absent.
+	pub fun GetByName(self, name: String) -> ?DbValue {
+		match self.ColumnIndex(name) {
+			.Some(idx) => self.Get(idx)
+			.None => .None
+		}
+	}
+
+	fun RequireByName(self, name: String) -> DbValue ! DbError {
+		let idx = match self.ColumnIndex(name) {
+			.Some(i) => i
+			.None => return .Err(DbError.NotFound("db: column not found: " + name))
+		}
+		if idx < 0 || idx >= self.values.Len() {
+			return .Err(DbError.NotFound("db: column index out of bounds: " + name))
+		}
+		.Ok(self.values[idx])
+	}
+
+	/// Reads column `name` as an `I64`.
+	pub fun GetInt(self, name: String) -> I64 ! DbError {
+		let v = try self.RequireByName(name)
+		match v {
+			.Int(n) => .Ok(n)
+			_ => .Err(DbError.TypeMismatch("db: column '" + name + "' expected int, got " + v.TypeName()))
+		}
+	}
+
+	/// Reads column `name` as a `String`.
+	pub fun GetStr(self, name: String) -> String ! DbError {
+		let v = try self.RequireByName(name)
+		match v {
+			.Text(s) => .Ok(s)
+			_ => .Err(DbError.TypeMismatch("db: column '" + name + "' expected text, got " + v.TypeName()))
+		}
+	}
+
+	/// Reads column `name` as a `Bool`.
+	pub fun GetBool(self, name: String) -> Bool ! DbError {
+		let v = try self.RequireByName(name)
+		match v {
+			.Bool(b) => .Ok(b)
+			_ => .Err(DbError.TypeMismatch("db: column '" + name + "' expected bool, got " + v.TypeName()))
+		}
+	}
+
+	/// Reads column `name` as an `F64`.
+	pub fun GetFloat(self, name: String) -> F64 ! DbError {
+		let v = try self.RequireByName(name)
+		match v {
+			.Float(f) => .Ok(f)
+			_ => .Err(DbError.TypeMismatch("db: column '" + name + "' expected float, got " + v.TypeName()))
+		}
+	}
+
+	/// Reads column `name` as raw bytes.
+	pub fun GetBytes(self, name: String) -> List[U8] ! DbError {
+		let v = try self.RequireByName(name)
+		match v {
+			.Bytes(bs) => .Ok(bs)
+			_ => .Err(DbError.TypeMismatch("db: column '" + name + "' expected bytes, got " + v.TypeName()))
+		}
+	}
+
+	/// Returns `true` if column `name` is SQL `NULL` or missing.
+	pub fun IsNull(self, name: String) -> Bool {
+		match self.GetByName(name) {
+			.Some(v) => v.IsNull()
+			.None => true
+		}
+	}
+}
+
+/// Result set returned by query operations.
+pub struct QueryResult {
+	pub columns: List[ColumnMeta]
+	pub rows: List[Row]
+	pub rowsAffected: I64 = 0
+}
+
+def QueryResult {
+	/// Constructs an empty `QueryResult`.
+	pub fun Empty() -> QueryResult {
+		QueryResult{ columns: []; rows: []; rowsAffected: 0 }
+	}
+}
+
+/// Summary returned by non-row-producing statements (`INSERT`/`UPDATE`/`DELETE`/DDL).
+pub struct ExecResult {
+	pub rowsAffected: I64 = 0
+	pub lastInsertId: I64 = 0
+}
+
+/// Pre-allocation and structural safety budgets enforced on queries and results.
+pub struct DbLimits {
+	pub maxRows: I64 = 100000
+	pub maxParams: I64 = 4096
+	pub maxSqlBytes: I64 = 262144
+}
+
+def DbLimits {
+	/// Returns default safety budgets (`maxRows = 100000`, `maxParams = 4096`, `maxSqlBytes = 256 KiB`).
+	pub fun Default() -> DbLimits {
+		DbLimits{}
+	}
+
+	/// Validates that all budget values are strictly positive.
+	pub fun Validate(self) -> Unit ! DbError {
+		if self.maxRows <= 0 {
+			return .Err(DbError.InvalidConfig("db: maxRows must be positive"))
+		}
+		if self.maxParams <= 0 {
+			return .Err(DbError.InvalidConfig("db: maxParams must be positive"))
+		}
+		if self.maxSqlBytes <= 0 {
+			return .Err(DbError.InvalidConfig("db: maxSqlBytes must be positive"))
+		}
+		.Ok(.())
+	}
+}
+
+/// Enforces `maxSqlBytes` and `maxParams` before dispatching a query or allocating parameter buffers.
+pub fun CheckSqlAndParams(sql: String, paramCount: I64, limits: DbLimits) -> Unit ! DbError {
+	if limits.maxSqlBytes > 0 && sql.Len() > limits.maxSqlBytes {
+		return .Err(DbError.LimitExceeded("db: SQL size exceeds maxSqlBytes (" + limits.maxSqlBytes.ToString() + ")"))
+	}
+	if limits.maxParams > 0 && paramCount > limits.maxParams {
+		return .Err(DbError.LimitExceeded("db: parameter count exceeds maxParams (" + limits.maxParams.ToString() + ")"))
+	}
+	.Ok(.())
+}
+
+/// Enforces `maxRows` on query result sets.
+pub fun CheckRowCount(rowCount: I64, limits: DbLimits) -> Unit ! DbError {
+	if limits.maxRows > 0 && rowCount > limits.maxRows {
+		return .Err(DbError.LimitExceeded("db: row count exceeds maxRows (" + limits.maxRows.ToString() + ")"))
+	}
+	.Ok(.())
+}
+
+/// Converts `sql_builder.SqlParam` values into `DbValue` with exact pre-allocation.
+pub fun ConvertSqlParams(params: List[sql_builder.SqlParam], limits: DbLimits) -> List[DbValue] ! DbError {
+	let n = params.Len()
+	if limits.maxParams > 0 && n > limits.maxParams {
+		return .Err(DbError.LimitExceeded("db: parameter count exceeds maxParams (" + limits.maxParams.ToString() + ")"))
+	}
+	let out = List[DbValue].WithCapacity(n)
+	var i: I64 = 0
+	for i < n {
+		out.Push(DbValue.FromSqlParam(params[i]))
+		i += 1
+	}
+	.Ok(out)
+}

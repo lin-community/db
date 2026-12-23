@@ -1,0 +1,147 @@
+//! Pure value, column, result, and error conversions between `db` and `lin-community/mysql`.
+
+import mysql
+
+/// Maximum signed 64-bit integer value (`I64::MAX`) expressed as `U64`.
+const MAX_I64_AS_U64: U64 = 9223372036854775807 as U64
+
+/// Converts a MySQL wire column type code into a readable type name.
+pub fun MysqlTypeName(columnType: U8) -> String {
+	if columnType == mysql.MYSQL_TYPE_DECIMAL || columnType == mysql.MYSQL_TYPE_NEWDECIMAL {
+		return "decimal"
+	}
+	if columnType == mysql.MYSQL_TYPE_TINY { return "tinyint" }
+	if columnType == mysql.MYSQL_TYPE_SHORT { return "smallint" }
+	if columnType == mysql.MYSQL_TYPE_INT24 { return "mediumint" }
+	if columnType == mysql.MYSQL_TYPE_LONG { return "int" }
+	if columnType == mysql.MYSQL_TYPE_LONGLONG { return "bigint" }
+	if columnType == mysql.MYSQL_TYPE_FLOAT { return "float" }
+	if columnType == mysql.MYSQL_TYPE_DOUBLE { return "double" }
+	if columnType == mysql.MYSQL_TYPE_NULL { return "null" }
+	if columnType == mysql.MYSQL_TYPE_TIMESTAMP { return "timestamp" }
+	if columnType == mysql.MYSQL_TYPE_DATE { return "date" }
+	if columnType == mysql.MYSQL_TYPE_TIME { return "time" }
+	if columnType == mysql.MYSQL_TYPE_DATETIME { return "datetime" }
+	if columnType == mysql.MYSQL_TYPE_YEAR { return "year" }
+	if columnType == mysql.MYSQL_TYPE_JSON { return "json" }
+	if columnType == mysql.MYSQL_TYPE_BIT { return "bit" }
+	if columnType == mysql.MYSQL_TYPE_TINY_BLOB || columnType == mysql.MYSQL_TYPE_MEDIUM_BLOB || columnType == mysql.MYSQL_TYPE_LONG_BLOB || columnType == mysql.MYSQL_TYPE_BLOB {
+		return "blob"
+	}
+	if columnType == mysql.MYSQL_TYPE_VARCHAR || columnType == mysql.MYSQL_TYPE_VAR_STRING {
+		return "varchar"
+	}
+	if columnType == mysql.MYSQL_TYPE_STRING { return "char" }
+	if columnType == mysql.MYSQL_TYPE_ENUM { return "enum" }
+	if columnType == mysql.MYSQL_TYPE_SET { return "set" }
+	if columnType == mysql.MYSQL_TYPE_GEOMETRY { return "geometry" }
+	"unknown"
+}
+
+/// Converts a `DbValue` into a `mysql.MysqlValue`.
+pub fun DbValueToMysql(v: DbValue) -> mysql.MysqlValue {
+	match v {
+		.Null => .Null
+		.Bool(b) => .Bool(b)
+		.Int(n) => .Int(n)
+		.Float(f) => .Float(f)
+		.Text(s) => .Text(s)
+		.Bytes(bs) => .Bytes(bs)
+	}
+}
+
+/// Converts a `mysql.MysqlValue` into a `DbValue`.
+///
+/// `MysqlValue.Uint(u)` converts to `DbValue.Int` when `u <= I64::MAX`,
+/// and preserves full precision as decimal `DbValue.Text` otherwise.
+pub fun MysqlValueToDb(v: mysql.MysqlValue) -> DbValue {
+	match v {
+		.Null => .Null
+		.Bool(b) => .Bool(b)
+		.Int(n) => .Int(n)
+		.Uint(u) => {
+			if u <= MAX_I64_AS_U64 {
+				.Int(u as I64)
+			} else {
+				.Text(u.ToString())
+			}
+		}
+		.Float(f) => .Float(f)
+		.Text(s) => .Text(s)
+		.Bytes(bs) => .Bytes(bs)
+	}
+}
+
+/// Pre-allocates and converts a slice of `DbValue` parameters into `List[mysql.MysqlValue]`.
+pub fun ConvertMysqlParams(params: List[DbValue]) -> List[mysql.MysqlValue] {
+	let n = params.Len()
+	let out = List[mysql.MysqlValue].WithCapacity(n)
+	var i: I64 = 0
+	for i < n {
+		out.Push(DbValueToMysql(params[i]))
+		i += 1
+	}
+	out
+}
+
+/// Converts a `mysql.QueryResult` into a unified `QueryResult`, sharing one column index across rows.
+pub fun ConvertMysqlResult(res: mysql.QueryResult, limits: DbLimits) -> QueryResult ! DbError {
+	let rowCount = res.rows.Len()
+	try CheckRowCount(rowCount, limits)
+	let colCount = res.columns.Len()
+	let cols = List[ColumnMeta].WithCapacity(colCount)
+	var ci: I64 = 0
+	for ci < colCount {
+		let c = res.columns[ci]
+		cols.Push(ColumnMeta{ name: c.name; typeName: MysqlTypeName(c.columnType) })
+		ci += 1
+	}
+	let colIndex = BuildColumnIndex(cols)
+	let rows = List[Row].WithCapacity(rowCount)
+	var ri: I64 = 0
+	for ri < rowCount {
+		let srcVals = res.rows[ri].values
+		let vn = srcVals.Len()
+		let vals = List[DbValue].WithCapacity(vn)
+		var vi: I64 = 0
+		for vi < vn {
+			vals.Push(MysqlValueToDb(srcVals[vi]))
+			vi += 1
+		}
+		rows.Push(Row.NewWithIndex(cols, colIndex, vals))
+		ri += 1
+	}
+	.Ok(QueryResult{ columns: cols; rows: rows; rowsAffected: 0 })
+}
+
+/// Converts a `mysql.ExecResult` into a unified `ExecResult`.
+pub fun ConvertMysqlExecResult(res: mysql.ExecResult) -> ExecResult {
+	let affected = if res.affectedRows <= MAX_I64_AS_U64 { res.affectedRows as I64 } else { 9223372036854775807 }
+	let lastId = if res.lastInsertId <= MAX_I64_AS_U64 { res.lastInsertId as I64 } else { 9223372036854775807 }
+	ExecResult{ rowsAffected: affected; lastInsertId: lastId }
+}
+
+/// Maps a `mysql.MysqlError` into a structured `DbError`.
+pub fun MapMysqlError(err: mysql.MysqlError) -> DbError {
+	let codeNum = err.code as I64
+	let codeStr = if codeNum > 0 { codeNum.ToString() } else { err.sqlState }
+	let state = err.sqlState
+	let kind = if codeNum == 1062 || codeNum == 1451 || codeNum == 1452 || codeNum == 1048 || codeNum == 3819 || state.StartsWith("23") {
+		DbErrorKind.Constraint
+	} else if codeNum == 1044 || codeNum == 1045 || codeNum == 1142 || state.StartsWith("28") {
+		DbErrorKind.Auth
+	} else if codeNum == 2002 || codeNum == 2003 || codeNum == 2006 || codeNum == 2013 || codeNum == 1040 || state.StartsWith("08") {
+		DbErrorKind.Connect
+	} else if codeNum > 0 {
+		DbErrorKind.Query
+	} else if err.message.Contains("closed") {
+		DbErrorKind.ConnClosed
+	} else if err.message.Contains("timeout") || err.message.Contains("timed out") {
+		DbErrorKind.Timeout
+	} else if err.message.Contains("connect") {
+		DbErrorKind.Connect
+	} else {
+		DbErrorKind.Query
+	}
+	DbError{ kind: kind; code: codeStr; message: err.ToString() }
+}

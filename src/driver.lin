@@ -1,0 +1,15 @@
+//! Driver-agnostic database connection trait.
+
+/// Abstract single-connection driver interface.
+///
+/// All receivers use `self` (never `var self`) so `dyn DbConn` dispatch avoids
+/// mutable borrow aliasing issues; concrete implementations guard mutable state
+/// behind boxed state and a capacity-1 `Channel[Bool]` lock.
+pub trait DbConn {
+	pub fun QueryParams(self, sql: String, params: List[DbValue]) -> QueryResult ! DbError
+	pub fun ExecParams(self, sql: String, params: List[DbValue]) -> ExecResult ! DbError
+	pub fun Begin(self) -> Unit ! DbError
+	pub fun Commit(self) -> Unit ! DbError
+	pub fun Rollback(self) -> Unit ! DbError
+	pub fun Close(self)
+}

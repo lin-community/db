@@ -1,0 +1,119 @@
+//! High-level `Database` handle wrapping driver connection acquisition, limits, and `WithTx`.
+
+import sql_builder
+
+/// Unified database handle compatible with custom drivers, `MockDriver`, MySQL, and PostgreSQL.
+pub struct Database {
+	dialect: DbDialect
+	driverName: String
+	acquireFn: () -> dyn DbConn ! DbError
+	limits: DbLimits
+}
+
+def Database {
+	/// Wraps a custom connection factory into a `Database` handle.
+	pub fun FromDriver(dialect: DbDialect, driverName: String, acquireFn: () -> dyn DbConn ! DbError, limits: DbLimits) -> Database {
+		Database{
+			dialect: dialect
+			driverName: driverName
+			acquireFn: acquireFn
+			limits: limits
+		}
+	}
+
+	/// Returns the configured SQL dialect.
+	pub fun Dialect(self) -> DbDialect {
+		self.dialect
+	}
+
+	/// Returns the driver name string.
+	pub fun DriverName(self) -> String {
+		self.driverName
+	}
+
+	/// Returns the configured safety budgets.
+	pub fun Limits(self) -> DbLimits {
+		self.limits
+	}
+
+	/// Executes a parameterized query using an acquired connection and returns all rows.
+	pub fun Query(self, sql: String, params: List[DbValue]) -> QueryResult ! DbError {
+		try CheckSqlAndParams(sql, params.Len(), self.limits)
+		let conn = try self.acquireFn()
+		defer {
+			conn.Close()
+		}
+		let res = try conn.QueryParams(sql, params)
+		try CheckRowCount(res.rows.Len(), self.limits)
+		.Ok(res)
+	}
+
+	/// Executes a parameterized command using an acquired connection.
+	pub fun Exec(self, sql: String, params: List[DbValue]) -> ExecResult ! DbError {
+		try CheckSqlAndParams(sql, params.Len(), self.limits)
+		let conn = try self.acquireFn()
+		defer {
+			conn.Close()
+		}
+		conn.ExecParams(sql, params)
+	}
+
+	/// Executes a `sql_builder.BuiltSql` query using an acquired connection.
+	pub fun QueryBuilt(self, built: sql_builder.BuiltSql) -> QueryResult ! DbError {
+		try CheckSqlAndParams(built.sql, built.params.Len(), self.limits)
+		let params = try ConvertSqlParams(built.params, self.limits)
+		self.Query(built.sql, params)
+	}
+
+	/// Executes a `sql_builder.BuiltSql` command using an acquired connection.
+	pub fun ExecBuilt(self, built: sql_builder.BuiltSql) -> ExecResult ! DbError {
+		try CheckSqlAndParams(built.sql, built.params.Len(), self.limits)
+		let params = try ConvertSqlParams(built.params, self.limits)
+		self.Exec(built.sql, params)
+	}
+
+	/// Runs `fn` inside a database transaction with NO internal lock held during `fn` (P8).
+	///
+	/// Commits automatically when `fn` returns `.Ok`, rolls back when `fn` returns `.Err`,
+	/// and rolls back then re-panics when `fn` panics (via `recover`).
+	pub fun WithTx(self, fn: (Tx) -> Unit ! DbError) -> Unit ! DbError {
+		let conn = try self.acquireFn()
+		if let .Err(e) = conn.Begin() {
+			conn.Close()
+			return .Err(e)
+		}
+		let tx = Tx.New(conn, self.limits)
+		let runRes = recover { fn(tx) }
+		match runRes {
+			.Err(panicMsg) => {
+				if !tx.IsCommitted() && !tx.IsRolledBack() && !tx.IsClosed() {
+					_ = tx.Rollback()
+				}
+				tx.FinalizeClose()
+				panic panicMsg
+			}
+			.Ok(inner) => {
+				match inner {
+					.Err(e) => {
+						if !tx.IsCommitted() && !tx.IsRolledBack() && !tx.IsClosed() {
+							_ = tx.Rollback()
+						}
+						tx.FinalizeClose()
+						.Err(e)
+					}
+					.Ok(_) => {
+						if !tx.IsCommitted() && !tx.IsRolledBack() && !tx.IsClosed() {
+							if let .Err(ce) = tx.Commit() {
+								_ = tx.Rollback()
+								tx.FinalizeClose()
+								return .Err(ce)
+							}
+						}
+						tx.FinalizeClose()
+						.Ok(.())
+					}
+				}
+			}
+		}
+	}
+}

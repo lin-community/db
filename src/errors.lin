@@ -1,0 +1,169 @@
+//! Structured database errors, savepoint name validation, and channel-based locking helpers.
+
+/// Classification of database errors returned across all drivers.
+pub enum DbErrorKind {
+	Connect
+	Auth
+	Query
+	Constraint
+	NotFound
+	TxClosed
+	ConnClosed
+	TypeMismatch
+	Timeout
+	LimitExceeded
+	InvalidConfig
+	Io
+}
+
+def DbErrorKind: ToString {
+	pub fun ToString(self) -> String {
+		match self {
+			.Connect => "Connect"
+			.Auth => "Auth"
+			.Query => "Query"
+			.Constraint => "Constraint"
+			.NotFound => "NotFound"
+			.TxClosed => "TxClosed"
+			.ConnClosed => "ConnClosed"
+			.TypeMismatch => "TypeMismatch"
+			.Timeout => "Timeout"
+			.LimitExceeded => "LimitExceeded"
+			.InvalidConfig => "InvalidConfig"
+			.Io => "Io"
+		}
+	}
+}
+
+def DbErrorKind: Eq {
+	pub fun Eq(self, other: DbErrorKind) -> Bool {
+		self.ToString() == other.ToString()
+	}
+}
+
+/// Structured error returned by unified `db` operations.
+pub struct DbError {
+	pub kind: DbErrorKind
+	pub code: String = ""
+	pub message: String
+}
+
+def DbError {
+	/// Constructs a `DbError` with an explicit kind, optional driver/SQLSTATE code, and message.
+	pub fun New(kind: DbErrorKind, code: String, message: String) -> DbError {
+		DbError{ kind: kind; code: code; message: message }
+	}
+
+	/// Constructs a `Connect` error.
+	pub fun Connect(message: String) -> DbError {
+		DbError{ kind: .Connect; code: ""; message: message }
+	}
+
+	/// Constructs an `Auth` error.
+	pub fun Auth(message: String) -> DbError {
+		DbError{ kind: .Auth; code: ""; message: message }
+	}
+
+	/// Constructs a `Query` error.
+	pub fun Query(message: String) -> DbError {
+		DbError{ kind: .Query; code: ""; message: message }
+	}
+
+	/// Constructs a `Constraint` error.
+	pub fun Constraint(message: String) -> DbError {
+		DbError{ kind: .Constraint; code: ""; message: message }
+	}
+
+	/// Constructs a `NotFound` error.
+	pub fun NotFound(message: String) -> DbError {
+		DbError{ kind: .NotFound; code: ""; message: message }
+	}
+
+	/// Constructs a `TxClosed` error.
+	pub fun TxClosed(message: String) -> DbError {
+		DbError{ kind: .TxClosed; code: ""; message: message }
+	}
+
+	/// Constructs a `ConnClosed` error.
+	pub fun ConnClosed(message: String) -> DbError {
+		DbError{ kind: .ConnClosed; code: ""; message: message }
+	}
+
+	/// Constructs a `TypeMismatch` error.
+	pub fun TypeMismatch(message: String) -> DbError {
+		DbError{ kind: .TypeMismatch; code: ""; message: message }
+	}
+
+	/// Constructs a `Timeout` error.
+	pub fun Timeout(message: String) -> DbError {
+		DbError{ kind: .Timeout; code: ""; message: message }
+	}
+
+	/// Constructs a `LimitExceeded` error.
+	pub fun LimitExceeded(message: String) -> DbError {
+		DbError{ kind: .LimitExceeded; code: ""; message: message }
+	}
+
+	/// Constructs an `InvalidConfig` error.
+	pub fun InvalidConfig(message: String) -> DbError {
+		DbError{ kind: .InvalidConfig; code: ""; message: message }
+	}
+
+	/// Constructs an `Io` error.
+	pub fun Io(message: String) -> DbError {
+		DbError{ kind: .Io; code: ""; message: message }
+	}
+}
+
+def DbError: ToString {
+	pub fun ToString(self) -> String {
+		if self.code.Len() > 0 {
+			return "db " + self.kind.ToString() + " [" + self.code + "]: " + self.message
+		}
+		"db " + self.kind.ToString() + ": " + self.message
+	}
+}
+
+/// Validates a SQL savepoint identifier against `[A-Za-z_][A-Za-z0-9_]{0,63}`.
+pub fun ValidateSavepointName(name: String) -> Unit ! DbError {
+	let bytes = name.Bytes()
+	let n = bytes.Len()
+	if n == 0 {
+		return .Err(DbError.InvalidConfig("db: savepoint name must not be empty"))
+	}
+	if n > 64 {
+		return .Err(DbError.InvalidConfig("db: savepoint name exceeds 64 bytes"))
+	}
+	let first = bytes[0]
+	let firstOk = first >= b'A' && first <= b'Z' || first >= b'a' && first <= b'z' || first == b'_'
+	if !firstOk {
+		return .Err(DbError.InvalidConfig("db: savepoint name must start with ASCII letter or '_'"))
+	}
+	var i: I64 = 1
+	for i < n {
+		let b = bytes[i]
+		let ok = b >= b'A' && b <= b'Z' || b >= b'a' && b <= b'z' || b >= b'0' && b <= b'9' || b == b'_'
+		if !ok {
+			return .Err(DbError.InvalidConfig("db: savepoint name contains forbidden character"))
+		}
+		i += 1
+	}
+	.Ok(.())
+}
+
+/// Creates a pre-seeded capacity-1 `Channel[Bool]` binary semaphore (C4).
+fun NewLock() -> Channel[Bool] {
+	let ch = Channel[Bool].New(1)
+	_ = ch.TrySend(true)
+	ch
+}
+
+/// Acquires the binary semaphore.
+fun AcquireLock(ch: Channel[Bool]) {
+	_ = <-ch
+}
+
+/// Releases the binary semaphore.
+fun ReleaseLock(ch: Channel[Bool]) {
+	_ = ch.TrySend(true)
+}

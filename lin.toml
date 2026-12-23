@@ -1,0 +1,13 @@
+[package]
+name = "db"
+version = "0.1.0"
+lin = ">=0.20.0"
+entry = "src"
+description = "Pure-Lin unified database abstraction layer (database/sql / JDBC-lite) with DbValue, Row, Tx, Savepoint, WithTx, MockDriver, and MySQL/PostgreSQL/sql-builder adapters."
+description_zh = "纯 Lin 统一数据库抽象层（对标 database/sql 与 JDBC-lite），提供 DbValue、Row、Tx、Savepoint、WithTx、MockDriver 以及 MySQL、PostgreSQL 与 sql-builder 适配。"
+license = "Apache-2.0"
+
+[dependencies]
+sql_builder = { pkg = "lin-community/sql-builder", version = ">=0.1.0" }
+"lin-community/mysql" = ">=0.1.6"
+"lin-community/postgres" = ">=0.1.6"
