@@ -1,0 +1,95 @@
+# db 0.1.0 — AI Quick Reference (llms.txt)
+
+> Pure-Lin unified database abstraction layer (`database/sql` / JDBC-lite) with `DbValue`, `Row`, `Tx`, `Savepoint`, `WithTx`, `MockDriver`, and MySQL/PostgreSQL/`sql-builder` adapters.
+
+- Package: `lin-community/db` `0.1.0` (`lin >=0.20.0`, validated on `0.20.2`); `entry = "src"`; pure Lin (zero FFI, no `sqlite`).
+- `lin.toml` dependency:
+  ```toml
+  [dependencies]
+  "lin-community/db" = ">=0.1.0"
+  sql_builder = { pkg = "lin-community/sql-builder", version = ">=0.1.0" }
+  ```
+- Direct deps: `sql_builder` (`lin-community/sql-builder`), `mysql >=0.1.6`, `postgres >=0.1.6`.
+- Gates: `Database.OpenMysql` and `Database.OpenPostgres` are `@file:When(BuildTarget.HAS_NET)`. All core types, `Tx`, `MockDriver`, and value/error mappers are pure.
+
+## Errors, Dialects, Values & Limits
+- `enum DbErrorKind { Connect Auth Query Constraint NotFound TxClosed ConnClosed TypeMismatch Timeout LimitExceeded InvalidConfig Io }`
+- `struct DbError { pub kind: DbErrorKind; pub code: String = ""; pub message: String }` — `.New(kind, code, msg)`, plus `.Connect`, `.Auth`, `.Query`, `.Constraint`, `.NotFound`, `.TxClosed`, `.ConnClosed`, `.TypeMismatch`, `.Timeout`, `.LimitExceeded`, `.InvalidConfig`, `.Io`.
+- `ValidateSavepointName(name: String) -> Unit ! DbError` (ASCII `[A-Za-z_][A-Za-z0-9_]{0,63}`, else `.InvalidConfig`).
+- `enum DbDialect { Postgres Mysql Sqlite }` — `.Name()`, `.ToSqlBuilder()`, `.FromSqlBuilder(d)`.
+- `enum DbValue { Null Bool(Bool) Int(I64) Float(F64) Text(String) Bytes(List[U8]) }` — `.IsNull()`, `.TypeName()`, `.FromSqlParam(p)`, `.ToSqlParam()`, strict `.AsInt()` / `.AsStr()` / `.AsBool()` / `.AsFloat()` / `.AsBytes() -> T ! DbError`.
+- `struct ColumnMeta { pub name: String; pub typeName: String = "" }` — `.New(name, typeName)`. `BuildColumnIndex(columns) -> Map[String, I64]`.
+- `struct Row { pub columns: List[ColumnMeta]; pub values: List[DbValue]; pub colIndex: Map[String, I64] = [:] }` — `.New`, `.NewWithIndex`, `.Len`, `.ColumnIndex(name)`, `.Get(idx)`, `.GetByName(name)`, strict `.GetInt`/`.GetStr`/`.GetBool`/`.GetFloat`/`.GetBytes`, `.IsNull(name)`.
+- `struct QueryResult { pub columns: List[ColumnMeta]; pub rows: List[Row]; pub rowsAffected: I64 = 0 }` — `.Empty()`.
+- `struct ExecResult { pub rowsAffected: I64 = 0; pub lastInsertId: I64 = 0 }`.
+- `struct DbLimits { pub maxRows: I64 = 100000; pub maxParams: I64 = 4096; pub maxSqlBytes: I64 = 262144 }` — `.Default()`, `.Validate()`.
+- Helpers: `CheckSqlAndParams(sql, paramCount, limits)`, `CheckRowCount(rowCount, limits)`, `ConvertSqlParams(params, limits)`.
+
+## Driver, Database, Tx & MockDriver
+- `trait DbConn` (all `self` receivers): `QueryParams(self, sql, params) -> QueryResult ! DbError`, `ExecParams(self, sql, params) -> ExecResult ! DbError`, `Begin(self) ! DbError`, `Commit(self) ! DbError`, `Rollback(self) ! DbError`, `Close(self)`.
+- `Database`:
+  - `.FromDriver(dialect, driverName, acquireFn: () -> dyn DbConn ! DbError, limits) -> Database`
+  - `@When(HAS_NET)` `.OpenMysql(dsn: String, maxOpen: I64, maxIdle: I64) -> Database ! DbError`
+  - `@When(HAS_NET)` `.OpenPostgres(url: String, maxConns: I64, maxIdle: I64) -> Database ! DbError`
+  - `.Dialect()`, `.DriverName()`, `.Limits()`
+  - `.Query(sql, params)`, `.Exec(sql, params)`, `.QueryBuilt(built: sql_builder.BuiltSql)`, `.ExecBuilt(built: sql_builder.BuiltSql)`
+  - `.WithTx(fn: (Tx) -> Unit ! DbError) -> Unit ! DbError`
+- `Tx` (mutex-guarded): `.New(conn, limits)`, `.IsClosed()`, `.Query`, `.Exec`, `.QueryBuilt`, `.ExecBuilt`, `.Savepoint(name)`, `.ReleaseSavepoint(name)`, `.RollbackTo(name)`, `.Commit()`, `.Rollback()`.
+- `MockDriver` / `MockConn`: `.New(dialect)`, `.Dialect()`, `.PushResult(qr)`, `.PushExecResult(er)`, `.PushError(e)`, `.PushBeginError(e)`, `.PushCommitError(e)`, `.RecordedSqls() -> List[String]`, `.RecordedParams() -> List[List[DbValue]]`, `.ActiveConns()`, `.ClearHistory()`, `.Open() -> MockConn`, `.Acquire() -> dyn DbConn ! DbError`, `.Database()`, `.DatabaseWithLimits(limits)`.
+
+## Adapters (MySQL & PostgreSQL)
+- MySQL: `MysqlTypeName`, `DbValueToMysql`, `MysqlValueToDb`, `ConvertMysqlParams`, `ConvertMysqlResult`, `ConvertMysqlExecResult`, `MapMysqlError`.
+  - `Uint(u)` -> `DbValue.Int` if `<= I64::MAX`, else decimal `DbValue.Text`. Exec `affectedRows`/`lastInsertId` clamped to `I64::MAX`.
+  - Error mapping: `1062|1451|1452|1048|3819` / SQLSTATE `23*` -> `Constraint`; `1044|1045|1142` / `28*` -> `Auth`; `2002|2003|2006|2013|1040` / `08*` -> `Connect`.
+- PostgreSQL: `PgOidTypeName`, `PgArrayToJson`, `DbValueToPg`, `PgValueToDb`, `ConvertPgParams`, `ConvertPgResult`, `ConvertPgExecResult`, `MapPgError`.
+  - `Json`/`Timestamp`/`Numeric`/`Uuid` -> `DbValue.Text`; `Array` -> JSON `DbValue.Text` (nested `Bytes` via `EncodeByteaHex`); `lastInsertId` is always `0`.
+  - Error mapping: `23*` -> `Constraint`, `28*` -> `Auth`, `08*` -> `Connect`, `57014` -> `Timeout`.
+
+## Critical Gotchas & Transaction Rules
+- **`WithTx` rollback guard**:
+  1. Calls `acquireFn()` and `conn.Begin()` (closes conn immediately if `Begin` fails).
+  2. Runs `recover { fn(tx) }` with **NO internal lock held during `fn`**.
+  3. On panic: rolls back (if not already committed/rolled back/closed), calls `FinalizeClose()`, and **re-panics**.
+  4. On `fn` returning `.Err(e)`: rolls back (if still open), closes conn, returns `.Err(e)`.
+  5. On `fn` returning `.Ok(_)`: auto-commits (if not already committed/rolled back/closed). `Commit()` only marks `committed = true` on success — if `Commit()` fails, `WithTx` **rolls back**, closes conn, and returns the commit error.
+- **No placeholder rewriting**: raw SQL goes verbatim to the driver (`$1, $2` for Postgres; `?` for MySQL). Prefer `QueryBuilt`/`ExecBuilt` with `sql_builder.BuiltSql` for dialect-portable SQL.
+- **Strict getters**: `DbValue.As*` and `Row.Get*` do **not** coerce types (`Null` or wrong type -> `.TypeMismatch`; missing column -> `.NotFound`). **`Row.IsNull(name)` returns `true` for both SQL `NULL` and missing columns.**
+- **`MockDriver` quirks**: FIFO queue (empty returns `QueryResult.Empty()` / `ExecResult{}`); cross-outcome fallback converts queued `Exec` <-> `Result`; `RecordedSqls()` includes `"BEGIN"`/`"COMMIT"`/`"ROLLBACK"` while `RecordedParams()` does not; no `PushRollbackError` method.
+- **Savepoint SQL**: validated by `[A-Za-z_][A-Za-z0-9_]{0,63}`, then emits `SAVEPOINT`/`RELEASE SAVEPOINT`/`ROLLBACK TO SAVEPOINT <name>`.
+- **`DbLimits`**: `OpenMysql`/`OpenPostgres` reject negative `maxOpen`/`maxIdle` with `.InvalidConfig`; `DbLimits.Validate` requires all three fields `> 0`.
+
+## Quick Recipe: `MockDriver`, `QueryBuilt` & `WithTx` + `Savepoint`
+```lin
+import db
+import sql_builder
+
+fun Example() -> Unit ! db.DbError {
+	let mock = db.MockDriver.New(.Postgres)
+	let connDb = mock.Database()
+	let cols = [db.ColumnMeta.New("id", "bigint"), db.ColumnMeta.New("name", "text")]
+	mock.PushResult(db.QueryResult{
+		columns: cols
+		rows: [db.Row.New(cols, [db.DbValue.Int(1), db.DbValue.Text("alice")])]
+		rowsAffected: 1
+	})
+
+	let built = match sql_builder.SelectBuilder.New()
+		.From("users").Columns(["id", "name"]).Where(sql_builder.Cond.EqInt("id", 1)).Build(.Postgres) {
+		.Ok(b) => b
+		.Err(e) => return .Err(db.DbError.Query(e.ToString()))
+	}
+	let res = try connDb.QueryBuilt(built)
+	let _name = try res.rows[0].GetStr("name")
+
+	try connDb.WithTx((tx) => {
+		_ = try tx.Exec("UPDATE users SET name = $1 WHERE id = $2", [.Text("bob"), .Int(1)])
+		try tx.Savepoint("sp_update")
+		try tx.ReleaseSavepoint("sp_update")
+		.Ok(.())
+	})
+	.Ok(.())
+}
+// Live pools (HAS_NET):
+// let pg = try db.Database.OpenPostgres("postgres://user:pass@127.0.0.1:5432/app", 8, 4)
+// let my = try db.Database.OpenMysql("mysql://user:pass@127.0.0.1:3306/app", 8, 4)
+```
