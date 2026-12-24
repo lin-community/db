@@ -161,7 +161,7 @@ def Database {
 		}
 		let cfg = match postgres.ParseConnUrl(url) {
 			.Ok(c) => c
-			.Err(e) => return .Err(DbError.InvalidConfig(e))
+			.Err(e) => return .Err(DbError.InvalidConfig(e.ToString()))
 		}
 		let pool = postgres.PgPool.NewWithIdle(cfg, maxConns, maxIdle)
 		let boxedPool = box pool

@@ -241,6 +241,16 @@ fun TestMysqlValueAndResultConversions(t: ^testing.Test) {
 	t.Equal(authErr.kind, DbErrorKind.Auth, "1045 maps to Auth")
 	let connErr = MapMysqlError(mysql.MysqlError{ code: 2002u16; sqlState: "HY000"; message: "Can't connect" })
 	t.Equal(connErr.kind, DbErrorKind.Connect, "2002 maps to Connect")
+	let closedKindErr = MapMysqlError(mysql.MysqlError.New(.Closed, "pool gone"))
+	t.Equal(closedKindErr.kind, DbErrorKind.ConnClosed, "MysqlErrorKind.Closed maps to ConnClosed")
+	let timeoutKindErr = MapMysqlError(mysql.MysqlError.New(.Timeout, "deadline"))
+	t.Equal(timeoutKindErr.kind, DbErrorKind.Timeout, "MysqlErrorKind.Timeout maps to Timeout")
+	let limitKindErr = MapMysqlError(mysql.MysqlError.New(.LimitExceeded, "packet too large"))
+	t.Equal(limitKindErr.kind, DbErrorKind.LimitExceeded, "MysqlErrorKind.LimitExceeded maps to LimitExceeded")
+	let ioKindErr = MapMysqlError(mysql.MysqlError.New(.Io, "broken pipe"))
+	t.Equal(ioKindErr.kind, DbErrorKind.Io, "MysqlErrorKind.Io maps to Io")
+	let ioConnErr = MapMysqlError(mysql.MysqlError.New(.Io, "failed to connect"))
+	t.Equal(ioConnErr.kind, DbErrorKind.Connect, "MysqlErrorKind.Io connect maps to Connect")
 }
 
 @Test

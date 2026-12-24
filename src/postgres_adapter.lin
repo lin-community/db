@@ -174,7 +174,7 @@ pub fun ConvertPgResult(res: postgres.QueryResult, limits: DbLimits) -> QueryRes
 		for vi < vn {
 			let pv = match srcRow.GetValue(vi) {
 				.Ok(val) => val
-				.Err(e) => return .Err(DbError.TypeMismatch(e))
+				.Err(e) => return .Err(DbError.TypeMismatch(e.ToString()))
 			}
 			vals.Push(PgValueToDb(pv))
 			vi += 1

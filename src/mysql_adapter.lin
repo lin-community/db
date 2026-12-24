@@ -134,14 +134,32 @@ pub fun MapMysqlError(err: mysql.MysqlError) -> DbError {
 		DbErrorKind.Connect
 	} else if codeNum > 0 {
 		DbErrorKind.Query
-	} else if err.message.Contains("closed") {
-		DbErrorKind.ConnClosed
-	} else if err.message.Contains("timeout") || err.message.Contains("timed out") {
-		DbErrorKind.Timeout
-	} else if err.message.Contains("connect") {
-		DbErrorKind.Connect
 	} else {
-		DbErrorKind.Query
+		match err.kind {
+			.Auth => DbErrorKind.Auth
+			.Closed => DbErrorKind.ConnClosed
+			.Timeout => DbErrorKind.Timeout
+			.LimitExceeded => DbErrorKind.LimitExceeded
+			.InvalidConfig => DbErrorKind.InvalidConfig
+			.Io => if err.message.Contains("closed") {
+				DbErrorKind.ConnClosed
+			} else if err.message.Contains("timeout") || err.message.Contains("timed out") {
+				DbErrorKind.Timeout
+			} else if err.message.Contains("connect") {
+				DbErrorKind.Connect
+			} else {
+				DbErrorKind.Io
+			}
+			_ => if err.message.Contains("closed") {
+				DbErrorKind.ConnClosed
+			} else if err.message.Contains("timeout") || err.message.Contains("timed out") {
+				DbErrorKind.Timeout
+			} else if err.message.Contains("connect") {
+				DbErrorKind.Connect
+			} else {
+				DbErrorKind.Query
+			}
+		}
 	}
 	DbError{ kind: kind; code: codeStr; message: err.ToString() }
 }
