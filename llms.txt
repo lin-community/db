@@ -1,95 +1,152 @@
-# db 0.1.0 — AI Quick Reference (llms.txt)
+# Lin Programming Language — LLM Reference (lin 0.21.0)
 
-> Pure-Lin unified database abstraction layer (`database/sql` / JDBC-lite) with `DbValue`, `Row`, `Tx`, `Savepoint`, `WithTx`, `MockDriver`, and MySQL/PostgreSQL/`sql-builder` adapters.
+> Auto-generated directly from the compiler's embedded prelude SSOT and source ASTs (`lin doc --format llms`).
 
-- Package: `lin-community/db` `0.1.0` (`lin >=0.20.0`, validated on `0.20.2`); `entry = "src"`; pure Lin (zero FFI, no `sqlite`).
-- `lin.toml` dependency:
-  ```toml
-  [dependencies]
-  "lin-community/db" = ">=0.1.0"
-  sql_builder = { pkg = "lin-community/sql-builder", version = ">=0.1.0" }
-  ```
-- Direct deps: `sql_builder` (`lin-community/sql-builder`), `mysql >=0.1.6`, `postgres >=0.1.6`.
-- Gates: `Database.OpenMysql` and `Database.OpenPostgres` are `@file:When(BuildTarget.HAS_NET)`. All core types, `Tx`, `MockDriver`, and value/error mappers are pure.
+## Syntax & Anti-Hallucination Quick Reference
+- **Declarations**: `fun Name(a: I64, b: String) -> I64 { ... }`, `let x = 1` (immutable), `var y = 2` (mutable), `const N = 10`. Visibility: `pub`, `internal`, or private by default. No `fn`, `mut`, `:=`, or mandatory semicolons.
+- **Methods & Traits**: `def Point { pub fun Len(self) -> F64 { ... }; pub fun Move(var self, dx: F64) { ... } }` and `def Point: ToString { ... }` (use `def`, NOT `impl`).
+- **Types & Generics**: `I8/I16/I32/I64/I128/ISize`, `U8/U16/U32/U64/U128/USize`, `F16/F32/F64`, `Bool`, `Char`, `String`, `Unit` (`F16`/`I128`/`U128` are non-FFI-safe across `@Extern`/`@Export`). Generics use brackets: `List[T]`, `Map[K, V]`, `Set[T]`, `?T` (`Option[T]`), `T ! E` (`Result[T, E]`), `^T` (heap ref), `*T` (unsafe raw ptr).
+- **Literals & Strings**: list `[1, 2]`, map `["k": 1]`, empty map `[:]`, struct `Point{ x: 1; y: 2 }` (separate inline fields with `;` or newlines, NOT `,`), byte literal `b'a'`, string interpolation `"hi ${name}"`, multiline indent-stripped `"""..."""` (content begins on next line), and raw strings `#"no "escape""#` / `#"""..."""#`.
+- **Control Flow**: `if cond { ... } else { ... }`, `if let .Some(v) = opt { ... }`, `for x in xs { ... }`, `for cond { ... }` (NO `while` keyword), `match v { .Ok(x) => x; .Err(e) => ... }`, `defer { ... }`.
+- **Error Handling**: `Result[T, E]` is written `T ! E` with `.Ok(v)` / `.Err(e)`. Propagate errors with prefix `try expr` (NOT postfix `?`). Coalesce `?T` with `opt ?? fallback`.
+- **Concurrency**: `let tk = spawn { ... }; tk.Join()`, `Channel[T].New(cap)` (`ch <- v`, `<-ch`), `Mutex[T].New(init)` (`.With[R]((st) => ...)` / `.Get()` / `.Set(v)`).
+- **Attributes & Testing**: `@Test fun TestFoo(t: ^testing.Test)`, `@Bench fun BenchFoo(b: ^testing.Bench)`, `@Derive(.Ord, .ToString)`, `@When(BuildTarget.OS == .Windows)`, `@file:When(...)`, `@Embed("file")`, `@Extern("sym", abi: "c")`.
+- **Machine-Readable CLI**: `lin check --format json`, `lin build --format json`, `lin test --format json`, `lin inspect --format json`, `lin targets --format json`, `lin doc --format llms`, `lin mcp`.
 
-## Errors, Dialects, Values & Limits
-- `enum DbErrorKind { Connect Auth Query Constraint NotFound TxClosed ConnClosed TypeMismatch Timeout LimitExceeded InvalidConfig Io }`
-- `struct DbError { pub kind: DbErrorKind; pub code: String = ""; pub message: String }` — `.New(kind, code, msg)`, plus `.Connect`, `.Auth`, `.Query`, `.Constraint`, `.NotFound`, `.TxClosed`, `.ConnClosed`, `.TypeMismatch`, `.Timeout`, `.LimitExceeded`, `.InvalidConfig`, `.Io`.
-- `ValidateSavepointName(name: String) -> Unit ! DbError` (ASCII `[A-Za-z_][A-Za-z0-9_]{0,63}`, else `.InvalidConfig`).
-- `enum DbDialect { Postgres Mysql Sqlite }` — `.Name()`, `.ToSqlBuilder()`, `.FromSqlBuilder(d)`.
-- `enum DbValue { Null Bool(Bool) Int(I64) Float(F64) Text(String) Bytes(List[U8]) }` — `.IsNull()`, `.TypeName()`, `.FromSqlParam(p)`, `.ToSqlParam()`, strict `.AsInt()` / `.AsStr()` / `.AsBool()` / `.AsFloat()` / `.AsBytes() -> T ! DbError`.
-- `struct ColumnMeta { pub name: String; pub typeName: String = "" }` — `.New(name, typeName)`. `BuildColumnIndex(columns) -> Map[String, I64]`.
-- `struct Row { pub columns: List[ColumnMeta]; pub values: List[DbValue]; pub colIndex: Map[String, I64] = [:] }` — `.New`, `.NewWithIndex`, `.Len`, `.ColumnIndex(name)`, `.Get(idx)`, `.GetByName(name)`, strict `.GetInt`/`.GetStr`/`.GetBool`/`.GetFloat`/`.GetBytes`, `.IsNull(name)`.
-- `struct QueryResult { pub columns: List[ColumnMeta]; pub rows: List[Row]; pub rowsAffected: I64 = 0 }` — `.Empty()`.
-- `struct ExecResult { pub rowsAffected: I64 = 0; pub lastInsertId: I64 = 0 }`.
-- `struct DbLimits { pub maxRows: I64 = 100000; pub maxParams: I64 = 4096; pub maxSqlBytes: I64 = 262144 }` — `.Default()`, `.Validate()`.
-- Helpers: `CheckSqlAndParams(sql, paramCount, limits)`, `CheckRowCount(rowCount, limits)`, `ConvertSqlParams(params, limits)`.
+## Module `src` [Requires: `HAS_NET`]
+High-level `Database` handle wrapping driver connection acquisition, limits, and `WithTx`.
+- `pub struct Database { /* private fields */ }` — Unified database handle compatible with custom drivers, `MockDriver`, MySQL, and PostgreSQL.
+- `pub fun Database.FromDriver(dialect: DbDialect, driverName: String, acquireFn: Func()->Result[dyn DbConn,DbError], limits: DbLimits) -> Database` — Wraps a custom connection factory into a `Database` handle.
+- `pub fun Database.Dialect(self) -> DbDialect` — Returns the configured SQL dialect.
+- `pub fun Database.DriverName(self) -> String` — Returns the driver name string.
+- `pub fun Database.Limits(self) -> DbLimits` — Returns the configured safety budgets.
+- `pub fun Database.Query(self, sql: String, params: List[DbValue]) -> Result[QueryResult,DbError]` — Executes a parameterized query using an acquired connection and returns all rows.
+- `pub fun Database.Exec(self, sql: String, params: List[DbValue]) -> Result[ExecResult,DbError]` — Executes a parameterized command using an acquired connection.
+- `pub fun Database.QueryBuilt(self, built: sql_builder.BuiltSql) -> Result[QueryResult,DbError]` — Executes a `sql_builder.BuiltSql` query using an acquired connection.
+- `pub fun Database.ExecBuilt(self, built: sql_builder.BuiltSql) -> Result[ExecResult,DbError]` — Executes a `sql_builder.BuiltSql` command using an acquired connection.
+- `pub fun Database.WithTx(self, fn: Func(Tx)->Result[Unit,DbError]) -> Result[Unit,DbError]` — Runs `fn` inside a database transaction with NO internal lock held during `fn` (P8).
+- `pub trait DbConn { fun QueryParams(self, sql: String, params: List[DbValue]) -> Result[QueryResult,DbError] fun ExecParams(self, sql: String, params: List[DbValue]) -> Result[ExecResult,DbError] fun Begin(self) -> Result[Unit,DbError] fun Commit(self) -> Result[Unit,DbError] fun Rollback(self) -> Result[Unit,DbError] fun Close(self) }` — Abstract single-connection driver interface.
+- `pub enum DbErrorKind { Connect Auth Query Constraint NotFound TxClosed ConnClosed TypeMismatch Timeout LimitExceeded InvalidConfig Io }` — Classification of database errors returned across all drivers.
+- `pub fun DbErrorKind.ToString(self) -> String`
+- `pub fun DbErrorKind.Eq(self, other: DbErrorKind) -> Bool`
+- `pub struct DbError { pub kind: DbErrorKind pub code: String pub message: String }` — Structured error returned by unified `db` operations.
+- `pub fun DbError.New(kind: DbErrorKind, code: String, message: String) -> DbError` — Constructs a `DbError` with an explicit kind, optional driver/SQLSTATE code, and message.
+- `pub fun DbError.Connect(message: String) -> DbError` — Constructs a `Connect` error.
+- `pub fun DbError.Auth(message: String) -> DbError` — Constructs an `Auth` error.
+- `pub fun DbError.Query(message: String) -> DbError` — Constructs a `Query` error.
+- `pub fun DbError.Constraint(message: String) -> DbError` — Constructs a `Constraint` error.
+- `pub fun DbError.NotFound(message: String) -> DbError` — Constructs a `NotFound` error.
+- `pub fun DbError.TxClosed(message: String) -> DbError` — Constructs a `TxClosed` error.
+- `pub fun DbError.ConnClosed(message: String) -> DbError` — Constructs a `ConnClosed` error.
+- `pub fun DbError.TypeMismatch(message: String) -> DbError` — Constructs a `TypeMismatch` error.
+- `pub fun DbError.Timeout(message: String) -> DbError` — Constructs a `Timeout` error.
+- `pub fun DbError.LimitExceeded(message: String) -> DbError` — Constructs a `LimitExceeded` error.
+- `pub fun DbError.InvalidConfig(message: String) -> DbError` — Constructs an `InvalidConfig` error.
+- `pub fun DbError.Io(message: String) -> DbError` — Constructs an `Io` error.
+- `pub fun DbError.ToString(self) -> String`
+- `pub fun ValidateSavepointName(name: String) -> Result[Unit,DbError]` — Validates a SQL savepoint identifier against `[A-Za-z_][A-Za-z0-9_]{0,63}`.
+- `pub struct MockDriver { /* private fields */ }` — Deterministic mock database driver recording executed SQL and serving queued outcomes.
+- `pub struct MockConn { /* private fields */ }` — Connection handle acquired from a `MockDriver`.
+- `pub fun MockConn.QueryParams(self, sql: String, params: List[DbValue]) -> Result[QueryResult,DbError]`
+- `pub fun MockConn.ExecParams(self, sql: String, params: List[DbValue]) -> Result[ExecResult,DbError]`
+- `pub fun MockConn.Begin(self) -> Result[Unit,DbError]`
+- `pub fun MockConn.Commit(self) -> Result[Unit,DbError]`
+- `pub fun MockConn.Rollback(self) -> Result[Unit,DbError]`
+- `pub fun MockConn.Close(self)`
+- `pub fun MockDriver.New(dialect: DbDialect) -> MockDriver` — Creates a new empty `MockDriver` for `dialect`.
+- `pub fun MockDriver.Dialect(self) -> DbDialect` — Returns the configured SQL dialect.
+- `pub fun MockDriver.PushResult(self, result: QueryResult)` — Queues a `QueryResult` to be returned by the next query call.
+- `pub fun MockDriver.PushExecResult(self, result: ExecResult)` — Queues an `ExecResult` to be returned by the next exec call.
+- `pub fun MockDriver.PushError(self, err: DbError)` — Queues a `DbError` to be returned by the next query or exec call.
+- `pub fun MockDriver.PushBeginError(self, err: DbError)` — Injects a one-shot error to be returned by the next `Begin` call.
+- `pub fun MockDriver.PushCommitError(self, err: DbError)` — Injects a one-shot error to be returned by the next `Commit` call.
+- `pub fun MockDriver.RecordedSqls(self) -> List[String]` — Returns a snapshot copy of all SQL strings recorded so far.
+- `pub fun MockDriver.RecordedParams(self) -> List[List[DbValue]]` — Returns a snapshot copy of all parameter lists recorded for query/exec calls.
+- `pub fun MockDriver.ActiveConns(self) -> I64` — Returns the number of currently open connections acquired from this mock driver.
+- `pub fun MockDriver.ClearHistory(self)` — Clears recorded SQL and parameter history (keeps queued outcomes and active connections).
+- `pub fun MockDriver.Open(self) -> MockConn` — Opens a concrete `MockConn` backed by this driver.
+- `pub fun MockDriver.Acquire(self) -> Result[dyn DbConn,DbError]` — Acquires a `dyn DbConn` backed by this driver.
+- `pub fun MockDriver.Database(self) -> Database` — Builds a `Database` handle backed by this mock driver using default limits.
+- `pub fun MockDriver.DatabaseWithLimits(self, limits: DbLimits) -> Database` — Builds a `Database` handle backed by this mock driver with explicit limits.
+- `pub fun MysqlTypeName(columnType: U8) -> String` — Converts a MySQL wire column type code into a readable type name.
+- `pub fun DbValueToMysql(v: DbValue) -> mysql.MysqlValue` — Converts a `DbValue` into a `mysql.MysqlValue`.
+- `pub fun MysqlValueToDb(v: mysql.MysqlValue) -> DbValue` — Converts a `mysql.MysqlValue` into a `DbValue`.
+- `pub fun ConvertMysqlParams(params: List[DbValue]) -> List[mysql.MysqlValue]` — Pre-allocates and converts a slice of `DbValue` parameters into `List[mysql.MysqlValue]`.
+- `pub fun ConvertMysqlResult(res: mysql.QueryResult, limits: DbLimits) -> Result[QueryResult,DbError]` — Converts a `mysql.QueryResult` into a unified `QueryResult`, sharing one column index across rows.
+- `pub fun ConvertMysqlExecResult(res: mysql.ExecResult) -> ExecResult` — Converts a `mysql.ExecResult` into a unified `ExecResult`.
+- `pub fun MapMysqlError(err: mysql.MysqlError) -> DbError` — Maps a `mysql.MysqlError` into a structured `DbError`.
+- `pub fun MysqlPoolConn.QueryParams(self, sql: String, params: List[DbValue]) -> Result[QueryResult,DbError]`
+- `pub fun MysqlPoolConn.ExecParams(self, sql: String, params: List[DbValue]) -> Result[ExecResult,DbError]`
+- `pub fun MysqlPoolConn.Begin(self) -> Result[Unit,DbError]`
+- `pub fun MysqlPoolConn.Commit(self) -> Result[Unit,DbError]`
+- `pub fun MysqlPoolConn.Rollback(self) -> Result[Unit,DbError]`
+- `pub fun MysqlPoolConn.Close(self)`
+- `pub fun Database.OpenMysql(dsn: String, maxOpen: I64, maxIdle: I64) -> Result[Database,DbError]` — Opens a MySQL-backed `Database` using `mysql.MysqlPool.FromDsnWithLimits`.
+- `pub fun PgOidTypeName(typeOid: I32) -> String` — Maps a PostgreSQL type OID to a readable type name.
+- `pub fun PgArrayToJson(items: List[postgres.PgValue]) -> String` — Renders a `postgres.PgValue.Array` payload as deterministic JSON text.
+- `pub fun DbValueToPg(v: DbValue) -> postgres.PgValue` — Converts a `DbValue` into a `postgres.PgValue`.
+- `pub fun PgValueToDb(v: postgres.PgValue) -> DbValue` — Converts a `postgres.PgValue` into a `DbValue`.
+- `pub fun ConvertPgParams(params: List[DbValue]) -> List[postgres.PgValue]` — Pre-allocates and converts `List[DbValue]` into `List[postgres.PgValue]`.
+- `pub fun ConvertPgResult(res: postgres.QueryResult, limits: DbLimits) -> Result[QueryResult,DbError]` — Converts a `postgres.QueryResult` into a unified `QueryResult`, sharing one column index across rows.
+- `pub fun ConvertPgExecResult(res: postgres.QueryResult) -> ExecResult` — Converts a `postgres.QueryResult` returned by an exec command into an `ExecResult`.
+- `pub fun MapPgError(err: postgres.PgError) -> DbError` — Maps a `postgres.PgError` into a structured `DbError` using SQLSTATE classes.
+- `pub fun PgPoolConn.QueryParams(self, sql: String, params: List[DbValue]) -> Result[QueryResult,DbError]`
+- `pub fun PgPoolConn.ExecParams(self, sql: String, params: List[DbValue]) -> Result[ExecResult,DbError]`
+- `pub fun PgPoolConn.Begin(self) -> Result[Unit,DbError]`
+- `pub fun PgPoolConn.Commit(self) -> Result[Unit,DbError]`
+- `pub fun PgPoolConn.Rollback(self) -> Result[Unit,DbError]`
+- `pub fun PgPoolConn.Close(self)`
+- `pub fun Database.OpenPostgres(url: String, maxConns: I64, maxIdle: I64) -> Result[Database,DbError]` — Opens a PostgreSQL-backed `Database` using `postgres.PgPool.NewWithIdle`.
+- `pub struct Tx { /* private fields */ }` — Active database transaction backed by boxed state and a `Channel[Bool](1)` lock.
+- `pub fun Tx.New(conn: dyn DbConn, limits: DbLimits) -> Tx` — Wraps an already-begun `DbConn` into a `Tx` handle.
+- `pub fun Tx.IsClosed(self) -> Bool` — Returns `true` if this transaction has been closed (committed, rolled back, or finalized).
+- `pub fun Tx.Query(self, sql: String, params: List[DbValue]) -> Result[QueryResult,DbError]` — Executes a parameterized query within this transaction.
+- `pub fun Tx.Exec(self, sql: String, params: List[DbValue]) -> Result[ExecResult,DbError]` — Executes a parameterized non-query statement within this transaction.
+- `pub fun Tx.QueryBuilt(self, built: sql_builder.BuiltSql) -> Result[QueryResult,DbError]` — Executes a `sql_builder.BuiltSql` query within this transaction.
+- `pub fun Tx.ExecBuilt(self, built: sql_builder.BuiltSql) -> Result[ExecResult,DbError]` — Executes a `sql_builder.BuiltSql` command within this transaction.
+- `pub fun Tx.Savepoint(self, name: String) -> Result[Unit,DbError]` — Creates a savepoint with a strictly validated ASCII identifier name.
+- `pub fun Tx.ReleaseSavepoint(self, name: String) -> Result[Unit,DbError]` — Releases an existing savepoint with a strictly validated ASCII identifier name.
+- `pub fun Tx.RollbackTo(self, name: String) -> Result[Unit,DbError]` — Rolls back the transaction to an existing savepoint with a strictly validated name.
+- `pub fun Tx.Commit(self) -> Result[Unit,DbError]` — Commits the transaction. Calling `Commit` on a closed transaction returns `TxClosed`.
+- `pub fun Tx.Rollback(self) -> Result[Unit,DbError]` — Rolls back the transaction.
+- `pub enum DbDialect { Postgres Mysql Sqlite }` — Supported SQL dialect identifiers aligned with `sql_builder.Dialect`.
+- `pub fun DbDialect.ToString(self) -> String`
+- `pub fun DbDialect.Name(self) -> String` — Returns the canonical lowercase dialect name.
+- `pub fun DbDialect.ToSqlBuilder(self) -> sql_builder.Dialect` — Converts this dialect to `sql_builder.Dialect`.
+- `pub fun DbDialect.FromSqlBuilder(d: sql_builder.Dialect) -> DbDialect` — Converts a `sql_builder.Dialect` to `DbDialect`.
+- `pub enum DbValue { Null Bool(Bool) Int(I64) Float(F64) Text(String) Bytes(List[U8]) }` — Unified SQL parameter and column value across all drivers.
+- `pub fun DbValue.IsNull(self) -> Bool` — Returns `true` if this value is SQL `NULL`.
+- `pub fun DbValue.TypeName(self) -> String` — Returns a human-readable type name for diagnostics.
+- `pub fun DbValue.FromSqlParam(p: sql_builder.SqlParam) -> DbValue` — Converts a `sql_builder.SqlParam` into a `DbValue`.
+- `pub fun DbValue.ToSqlParam(self) -> sql_builder.SqlParam` — Converts this `DbValue` into a `sql_builder.SqlParam`.
+- `pub fun DbValue.AsInt(self) -> Result[I64,DbError]` — Extracts an `I64`, returning `.TypeMismatch` for any other variant (including `Null`).
+- `pub fun DbValue.AsStr(self) -> Result[String,DbError]` — Extracts a `String`, returning `.TypeMismatch` for any other variant (including `Null`).
+- `pub fun DbValue.AsBool(self) -> Result[Bool,DbError]` — Extracts a `Bool`, returning `.TypeMismatch` for any other variant (including `Null`).
+- `pub fun DbValue.AsFloat(self) -> Result[F64,DbError]` — Extracts an `F64`, returning `.TypeMismatch` for any other variant (including `Null`).
+- `pub fun DbValue.AsBytes(self) -> Result[List[U8],DbError]` — Extracts raw bytes, returning `.TypeMismatch` for any other variant (including `Null`).
+- `pub struct ColumnMeta { pub name: String pub typeName: String }` — Column metadata describing a single column in a `QueryResult` or `Row`.
+- `pub fun ColumnMeta.New(name: String, typeName: String) -> ColumnMeta` — Constructs a `ColumnMeta` with a name and optional type name.
+- `pub fun BuildColumnIndex(columns: List[ColumnMeta]) -> Map[String,I64]` — Builds an O(1) first-occurrence column-name lookup map for `columns`.
+- `pub struct Row { pub columns: List[ColumnMeta] pub values: List[DbValue] pub colIndex: Map[String,I64] }` — A single row of typed database values with index and O(1) name lookup.
+- `pub fun Row.New(columns: List[ColumnMeta], values: List[DbValue]) -> Row` — Constructs a `Row` with a prebuilt column-name lookup index.
+- `pub fun Row.NewWithIndex(columns: List[ColumnMeta], colIndex: Map[String,I64], values: List[DbValue]) -> Row` — Constructs a `Row` reusing a shared column-name lookup index across a result set.
+- `pub fun Row.Len(self) -> I64` — Returns the number of values in this row.
+- `pub fun Row.ColumnIndex(self, name: String) -> Option[I64]` — Finds the zero-based column index matching `name`.
+- `pub fun Row.Get(self, idx: I64) -> Option[DbValue]` — Returns the value at column index `idx`, or `.None` if out of bounds.
+- `pub fun Row.GetByName(self, name: String) -> Option[DbValue]` — Returns the value for column `name`, or `.None` if absent.
+- `pub fun Row.GetInt(self, name: String) -> Result[I64,DbError]` — Reads column `name` as an `I64`.
+- `pub fun Row.GetStr(self, name: String) -> Result[String,DbError]` — Reads column `name` as a `String`.
+- `pub fun Row.GetBool(self, name: String) -> Result[Bool,DbError]` — Reads column `name` as a `Bool`.
+- `pub fun Row.GetFloat(self, name: String) -> Result[F64,DbError]` — Reads column `name` as an `F64`.
+- `pub fun Row.GetBytes(self, name: String) -> Result[List[U8],DbError]` — Reads column `name` as raw bytes.
+- `pub fun Row.IsNull(self, name: String) -> Bool` — Returns `true` if column `name` is SQL `NULL` or missing.
+- `pub struct QueryResult { pub columns: List[ColumnMeta] pub rows: List[Row] pub rowsAffected: I64 }` — Result set returned by query operations.
+- `pub fun QueryResult.Empty() -> QueryResult` — Constructs an empty `QueryResult`.
+- `pub struct ExecResult { pub rowsAffected: I64 pub lastInsertId: I64 }` — Summary returned by non-row-producing statements (`INSERT`/`UPDATE`/`DELETE`/DDL).
+- `pub struct DbLimits { pub maxRows: I64 pub maxParams: I64 pub maxSqlBytes: I64 }` — Pre-allocation and structural safety budgets enforced on queries and results.
+- `pub fun DbLimits.Default() -> DbLimits` — Returns default safety budgets (`maxRows = 100000`, `maxParams = 4096`, `maxSqlBytes = 256 KiB`).
+- `pub fun DbLimits.Validate(self) -> Result[Unit,DbError]` — Validates that all budget values are strictly positive.
+- `pub fun CheckSqlAndParams(sql: String, paramCount: I64, limits: DbLimits) -> Result[Unit,DbError]` — Enforces `maxSqlBytes` and `maxParams` before dispatching a query or allocating parameter buffers.
+- `pub fun CheckRowCount(rowCount: I64, limits: DbLimits) -> Result[Unit,DbError]` — Enforces `maxRows` on query result sets.
+- `pub fun ConvertSqlParams(params: List[sql_builder.SqlParam], limits: DbLimits) -> Result[List[DbValue],DbError]` — Converts `sql_builder.SqlParam` values into `DbValue` with exact pre-allocation.
 
-## Driver, Database, Tx & MockDriver
-- `trait DbConn` (all `self` receivers): `QueryParams(self, sql, params) -> QueryResult ! DbError`, `ExecParams(self, sql, params) -> ExecResult ! DbError`, `Begin(self) ! DbError`, `Commit(self) ! DbError`, `Rollback(self) ! DbError`, `Close(self)`.
-- `Database`:
-  - `.FromDriver(dialect, driverName, acquireFn: () -> dyn DbConn ! DbError, limits) -> Database`
-  - `@When(HAS_NET)` `.OpenMysql(dsn: String, maxOpen: I64, maxIdle: I64) -> Database ! DbError`
-  - `@When(HAS_NET)` `.OpenPostgres(url: String, maxConns: I64, maxIdle: I64) -> Database ! DbError`
-  - `.Dialect()`, `.DriverName()`, `.Limits()`
-  - `.Query(sql, params)`, `.Exec(sql, params)`, `.QueryBuilt(built: sql_builder.BuiltSql)`, `.ExecBuilt(built: sql_builder.BuiltSql)`
-  - `.WithTx(fn: (Tx) -> Unit ! DbError) -> Unit ! DbError`
-- `Tx` (mutex-guarded): `.New(conn, limits)`, `.IsClosed()`, `.Query`, `.Exec`, `.QueryBuilt`, `.ExecBuilt`, `.Savepoint(name)`, `.ReleaseSavepoint(name)`, `.RollbackTo(name)`, `.Commit()`, `.Rollback()`.
-- `MockDriver` / `MockConn`: `.New(dialect)`, `.Dialect()`, `.PushResult(qr)`, `.PushExecResult(er)`, `.PushError(e)`, `.PushBeginError(e)`, `.PushCommitError(e)`, `.RecordedSqls() -> List[String]`, `.RecordedParams() -> List[List[DbValue]]`, `.ActiveConns()`, `.ClearHistory()`, `.Open() -> MockConn`, `.Acquire() -> dyn DbConn ! DbError`, `.Database()`, `.DatabaseWithLimits(limits)`.
-
-## Adapters (MySQL & PostgreSQL)
-- MySQL: `MysqlTypeName`, `DbValueToMysql`, `MysqlValueToDb`, `ConvertMysqlParams`, `ConvertMysqlResult`, `ConvertMysqlExecResult`, `MapMysqlError`.
-  - `Uint(u)` -> `DbValue.Int` if `<= I64::MAX`, else decimal `DbValue.Text`. Exec `affectedRows`/`lastInsertId` clamped to `I64::MAX`.
-  - Error mapping: `1062|1451|1452|1048|3819` / SQLSTATE `23*` -> `Constraint`; `1044|1045|1142` / `28*` -> `Auth`; `2002|2003|2006|2013|1040` / `08*` -> `Connect`.
-- PostgreSQL: `PgOidTypeName`, `PgArrayToJson`, `DbValueToPg`, `PgValueToDb`, `ConvertPgParams`, `ConvertPgResult`, `ConvertPgExecResult`, `MapPgError`.
-  - `Json`/`Timestamp`/`Numeric`/`Uuid` -> `DbValue.Text`; `Array` -> JSON `DbValue.Text` (nested `Bytes` via `EncodeByteaHex`); `lastInsertId` is always `0`.
-  - Error mapping: `23*` -> `Constraint`, `28*` -> `Auth`, `08*` -> `Connect`, `57014` -> `Timeout`.
-
-## Critical Gotchas & Transaction Rules
-- **`WithTx` rollback guard**:
-  1. Calls `acquireFn()` and `conn.Begin()` (closes conn immediately if `Begin` fails).
-  2. Runs `recover { fn(tx) }` with **NO internal lock held during `fn`**.
-  3. On panic: rolls back (if not already committed/rolled back/closed), calls `FinalizeClose()`, and **re-panics**.
-  4. On `fn` returning `.Err(e)`: rolls back (if still open), closes conn, returns `.Err(e)`.
-  5. On `fn` returning `.Ok(_)`: auto-commits (if not already committed/rolled back/closed). `Commit()` only marks `committed = true` on success — if `Commit()` fails, `WithTx` **rolls back**, closes conn, and returns the commit error.
-- **No placeholder rewriting**: raw SQL goes verbatim to the driver (`$1, $2` for Postgres; `?` for MySQL). Prefer `QueryBuilt`/`ExecBuilt` with `sql_builder.BuiltSql` for dialect-portable SQL.
-- **Strict getters**: `DbValue.As*` and `Row.Get*` do **not** coerce types (`Null` or wrong type -> `.TypeMismatch`; missing column -> `.NotFound`). **`Row.IsNull(name)` returns `true` for both SQL `NULL` and missing columns.**
-- **`MockDriver` quirks**: FIFO queue (empty returns `QueryResult.Empty()` / `ExecResult{}`); cross-outcome fallback converts queued `Exec` <-> `Result`; `RecordedSqls()` includes `"BEGIN"`/`"COMMIT"`/`"ROLLBACK"` while `RecordedParams()` does not; no `PushRollbackError` method.
-- **Savepoint SQL**: validated by `[A-Za-z_][A-Za-z0-9_]{0,63}`, then emits `SAVEPOINT`/`RELEASE SAVEPOINT`/`ROLLBACK TO SAVEPOINT <name>`.
-- **`DbLimits`**: `OpenMysql`/`OpenPostgres` reject negative `maxOpen`/`maxIdle` with `.InvalidConfig`; `DbLimits.Validate` requires all three fields `> 0`.
-
-## Quick Recipe: `MockDriver`, `QueryBuilt` & `WithTx` + `Savepoint`
-```lin
-import db
-import sql_builder
-
-fun Example() -> Unit ! db.DbError {
-	let mock = db.MockDriver.New(.Postgres)
-	let connDb = mock.Database()
-	let cols = [db.ColumnMeta.New("id", "bigint"), db.ColumnMeta.New("name", "text")]
-	mock.PushResult(db.QueryResult{
-		columns: cols
-		rows: [db.Row.New(cols, [db.DbValue.Int(1), db.DbValue.Text("alice")])]
-		rowsAffected: 1
-	})
-
-	let built = match sql_builder.SelectBuilder.New()
-		.From("users").Columns(["id", "name"]).Where(sql_builder.Cond.EqInt("id", 1)).Build(.Postgres) {
-		.Ok(b) => b
-		.Err(e) => return .Err(db.DbError.Query(e.ToString()))
-	}
-	let res = try connDb.QueryBuilt(built)
-	let _name = try res.rows[0].GetStr("name")
-
-	try connDb.WithTx((tx) => {
-		_ = try tx.Exec("UPDATE users SET name = $1 WHERE id = $2", [.Text("bob"), .Int(1)])
-		try tx.Savepoint("sp_update")
-		try tx.ReleaseSavepoint("sp_update")
-		.Ok(.())
-	})
-	.Ok(.())
-}
-// Live pools (HAS_NET):
-// let pg = try db.Database.OpenPostgres("postgres://user:pass@127.0.0.1:5432/app", 8, 4)
-// let my = try db.Database.OpenMysql("mysql://user:pass@127.0.0.1:3306/app", 8, 4)
-```

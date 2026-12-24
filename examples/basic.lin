@@ -1,0 +1,7 @@
+import db
+
+pub fun Main() -> I64 {
+	let opts = db.DbLimits{}
+	Println("db maxParams=" + opts.maxParams.ToString())
+	0
+}
