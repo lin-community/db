@@ -52,6 +52,16 @@ def Tx {
 		(*self.state).committed
 	}
 
+	/// Returns `true` if this transaction has been committed, rolled back, or closed (single lock acquire).
+	fun IsDone(self) -> Bool {
+		let lock = self.lock
+		AcquireLock(lock)
+		defer {
+			ReleaseLock(lock)
+		}
+		(*self.state).committed || (*self.state).rolledBack || (*self.state).closed
+	}
+
 	/// Returns `true` if this transaction has been rolled back.
 	fun IsRolledBack(self) -> Bool {
 		let lock = self.lock
@@ -97,7 +107,6 @@ def Tx {
 	/// Executes a `sql_builder.BuiltSql` query within this transaction.
 	pub fun QueryBuilt(self, built: sql_builder.BuiltSql) -> QueryResult ! DbError {
 		let limits = (*self.state).limits
-		try CheckSqlAndParams(built.sql, built.params.Len(), limits)
 		let params = try ConvertSqlParams(built.params, limits)
 		self.Query(built.sql, params)
 	}
@@ -105,7 +114,6 @@ def Tx {
 	/// Executes a `sql_builder.BuiltSql` command within this transaction.
 	pub fun ExecBuilt(self, built: sql_builder.BuiltSql) -> ExecResult ! DbError {
 		let limits = (*self.state).limits
-		try CheckSqlAndParams(built.sql, built.params.Len(), limits)
 		let params = try ConvertSqlParams(built.params, limits)
 		self.Exec(built.sql, params)
 	}

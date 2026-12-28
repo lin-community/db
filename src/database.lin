@@ -65,14 +65,12 @@ def Database {
 
 	/// Executes a `sql_builder.BuiltSql` query using an acquired connection.
 	pub fun QueryBuilt(self, built: sql_builder.BuiltSql) -> QueryResult ! DbError {
-		try CheckSqlAndParams(built.sql, built.params.Len(), self.limits)
 		let params = try ConvertSqlParams(built.params, self.limits)
 		self.Query(built.sql, params)
 	}
 
 	/// Executes a `sql_builder.BuiltSql` command using an acquired connection.
 	pub fun ExecBuilt(self, built: sql_builder.BuiltSql) -> ExecResult ! DbError {
-		try CheckSqlAndParams(built.sql, built.params.Len(), self.limits)
 		let params = try ConvertSqlParams(built.params, self.limits)
 		self.Exec(built.sql, params)
 	}
@@ -91,7 +89,7 @@ def Database {
 		let runRes = recover { fn(tx) }
 		match runRes {
 			.Err(panicMsg) => {
-				if !tx.IsCommitted() && !tx.IsRolledBack() && !tx.IsClosed() {
+				if !tx.IsDone() {
 					_ = tx.Rollback()
 				}
 				tx.FinalizeClose()
@@ -100,14 +98,14 @@ def Database {
 			.Ok(inner) => {
 				match inner {
 					.Err(e) => {
-						if !tx.IsCommitted() && !tx.IsRolledBack() && !tx.IsClosed() {
+						if !tx.IsDone() {
 							_ = tx.Rollback()
 						}
 						tx.FinalizeClose()
 						.Err(e)
 					}
 					.Ok(_) => {
-						if !tx.IsCommitted() && !tx.IsRolledBack() && !tx.IsClosed() {
+						if !tx.IsDone() {
 							if let .Err(ce) = tx.Commit() {
 								_ = tx.Rollback()
 								tx.FinalizeClose()
