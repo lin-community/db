@@ -163,7 +163,9 @@ def Tx {
 			ReleaseLock(lock)
 		}
 		let st = self.state
-		if (*st).closed { return .Err(DbError.TxClosed("db: transaction is closed")) }
+		if (*st).closed {
+			return .Err(DbError.TxClosed("db: transaction is closed"))
+		}
 		try (*st).conn.Commit()
 		(*st).closed = true
 		(*st).committed = true
@@ -180,8 +182,12 @@ def Tx {
 			ReleaseLock(lock)
 		}
 		let st = self.state
-		if (*st).committed || (*st).rolledBack { return .Ok(.()) }
-		if (*st).closed { return .Err(DbError.TxClosed("db: transaction is closed")) }
+		if (*st).committed || (*st).rolledBack {
+			return .Ok(.())
+		}
+		if (*st).closed {
+			return .Err(DbError.TxClosed("db: transaction is closed"))
+		}
 		let res = (*st).conn.Rollback()
 		(*st).closed = true
 		(*st).rolledBack = true

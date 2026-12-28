@@ -41,7 +41,9 @@ pub struct MockConn {
 
 fun PopMockOutcome(st: ^MockState) -> ?MockOutcome {
 	let head = (*st).head
-	if head >= (*st).outcomes.Len() { return .None }
+	if head >= (*st).outcomes.Len() {
+		return .None
+	}
 	let item = (*st).outcomes[head]
 	let next = head + 1
 	if next >= (*st).outcomes.Len() {

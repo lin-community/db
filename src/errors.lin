@@ -135,14 +135,14 @@ pub fun ValidateSavepointName(name: String) -> Unit ! DbError {
 		return .Err(DbError.InvalidConfig("db: savepoint name exceeds 64 bytes"))
 	}
 	let first = bytes[0]
-	let firstOk = first >= b'A' && first <= b'Z' || first >= b'a' && first <= b'z' || first == b'_'
+	let firstOk = (first >= b'A' && first <= b'Z') || (first >= b'a' && first <= b'z') || first == b'_'
 	if !firstOk {
 		return .Err(DbError.InvalidConfig("db: savepoint name must start with ASCII letter or '_'"))
 	}
 	var i: I64 = 1
 	for i < n {
 		let b = bytes[i]
-		let ok = b >= b'A' && b <= b'Z' || b >= b'a' && b <= b'z' || b >= b'0' && b <= b'9' || b == b'_'
+		let ok = (b >= b'A' && b <= b'Z') || (b >= b'a' && b <= b'z') || (b >= b'0' && b <= b'9') || b == b'_'
 		if !ok {
 			return .Err(DbError.InvalidConfig("db: savepoint name contains forbidden character"))
 		}

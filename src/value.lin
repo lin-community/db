@@ -200,10 +200,14 @@ def Row {
 	/// Uses `colIndex` when populated (O(1)) and falls back to a linear scan for
 	/// rows built with struct literals that leave `colIndex` empty.
 	pub fun ColumnIndex(self, name: String) -> ?I64 {
-		if self.colIndex.Len() > 0 { return self.colIndex.Get(name) }
+		if self.colIndex.Len() > 0 {
+			return self.colIndex.Get(name)
+		}
 		var i: I64 = 0
 		for i < self.columns.Len() {
-			if self.columns[i].name == name { return .Some(i) }
+			if self.columns[i].name == name {
+				return .Some(i)
+			}
 			i += 1
 		}
 		.None
@@ -211,7 +215,9 @@ def Row {
 
 	/// Returns the value at column index `idx`, or `.None` if out of bounds.
 	pub fun Get(self, idx: I64) -> ?DbValue {
-		if idx < 0 || idx >= self.values.Len() { return .None }
+		if idx < 0 || idx >= self.values.Len() {
+			return .None
+		}
 		.Some(self.values[idx])
 	}
 

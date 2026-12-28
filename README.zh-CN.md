@@ -8,11 +8,10 @@
 - **结构化错误体系**：`DbErrorKind` 覆盖 `Connect`、`Auth`、`Query`、`Constraint`、`NotFound`、`TxClosed`、`ConnClosed`、`TypeMismatch`、`Timeout`、`LimitExceeded`、`InvalidConfig` 与 `Io`，`DbError` 保留底层驱动错误码或 SQLSTATE。
 - **统一的 `DbConn` Trait**：所有方法统一采用 `self` 接收者（禁用 `var self`），具体实现将可变状态放入堆箱 `^T` 并配合容量为 1 的 `Channel[Bool]` 信号量保护。
 - **事务与保存点（`Tx`）**：支持 `Query`、`Exec`、`QueryBuilt`、`ExecBuilt`、`Savepoint`、`ReleaseSavepoint`、`RollbackTo`、`Commit` 与 `Rollback`。`Commit` 后再调用 `Rollback` 为安全 no-op；保存点名称严格校验 `[A-Za-z_][A-Za-z0-9_]{0,63}` 以防 SQL 注入。
-- **高层 `Database` 句柄**：提供 `OpenMysql`、`OpenPostgres`、`FromDriver`、`Query`、`Exec`、`QueryBuilt`、`ExecBuilt` 与 `WithTx`（`.Ok` 自动提交，`.Err` 或 panic 经 `recover` 捕获后自动回滚并重抛，用户回调全程在锁外执行）。
-- **驱动与构建器适配**：
-  - `lin-community/sql-builder`：预分配转换 `sql_builder.BuiltSql` 与 `SqlParam`。
-  - `lin-community/mysql`：封装 `MysqlPool`；`MysqlValue.Uint` 在 `<= I64::MAX` 时转为 `DbValue.Int`，超界时转为十进制 `DbValue.Text` 保留完整精度。
-  - `lin-community/postgres`：封装 `PgPool`；`PgValue.Json`/`Timestamp`/`Numeric`/`Uuid` 转为 `DbValue.Text`，`PgValue.Array` 转为确定性 JSON 文本。
+- **高层 `Database` 句柄**：提供 `FromDriver`、`Query`、`Exec`、`QueryBuilt`、`ExecBuilt` 与 `WithTx`（`.Ok` 自动提交，`.Err` 或 panic 经 `recover` 捕获后自动回滚并重抛，用户回调全程在锁外执行）。
+- **依赖倒置架构（自 `0.2.0` 起）**：
+  - `db` 仅依赖 `lin-community/sql-builder`（预分配转换 `sql_builder.BuiltSql` 与 `SqlParam`），不反向硬依赖具体网络驱动或 TLS 栈。
+  - 具体数据库驱动（`lin-community/mysql >=0.3.0`、`lin-community/postgres >=0.3.0` 或自定义驱动）实现 `db.DbConn` 并通过 `db.Database.FromDriver` 提供 `OpenDatabase(...)` / `WrapPool(...)`。
 - **内置 `MockDriver`**：线程安全的确定性内存模拟驱动，支持 100% 离线单元测试、并发 `--race` 验证与基准测试。
 
 ## 安装
@@ -21,7 +20,7 @@
 
 ```toml
 [dependencies]
-"lin-community/db" = ">=0.1.0"
+"lin-community/db" = ">=0.2.0"
 ```
 
 ## 快速上手
@@ -67,14 +66,18 @@ fun Example() -> Unit ! db.DbError {
 
 ## 连接真实数据库池
 
+自 `0.2.0` 起，具体数据库驱动适配器已下沉至各驱动包，应用只需按需引入所用驱动：
+
 ```lin
 import db
+import mysql
+import postgres
 
-// MySQL（需支持 HAS_NET 的目标平台）
-let mysqlDb = try db.Database.OpenMysql("mysql://user:pass@127.0.0.1:3306/app", 8, 4)
+// MySQL（依赖 lin-community/mysql >=0.3.0，需支持 HAS_NET）
+let mysqlDb: db.Database = try mysql.OpenDatabase("mysql://user:pass@127.0.0.1:3306/app", 8, 4)
 
-// PostgreSQL（需支持 HAS_NET 的目标平台）
-let pgDb = try db.Database.OpenPostgres("postgres://user:pass@127.0.0.1:5432/app", 8, 4)
+// PostgreSQL（依赖 lin-community/postgres >=0.3.0，需支持 HAS_NET）
+let pgDb: db.Database = try postgres.OpenDatabase("postgres://user:pass@127.0.0.1:5432/app", 8, 4)
 ```
 
 ## 性能基线（Performance Baselines）

@@ -1,4 +1,4 @@
-# Lin Programming Language — LLM Reference (lin 0.21.0)
+# Lin Programming Language — LLM Reference (lin 0.22.0-dev)
 
 > Auto-generated directly from the compiler's embedded prelude SSOT and source ASTs (`lin doc --format llms`).
 
@@ -13,7 +13,7 @@
 - **Attributes & Testing**: `@Test fun TestFoo(t: ^testing.Test)`, `@Bench fun BenchFoo(b: ^testing.Bench)`, `@Derive(.Ord, .ToString)`, `@When(BuildTarget.OS == .Windows)`, `@file:When(...)`, `@Embed("file")`, `@Extern("sym", abi: "c")`.
 - **Machine-Readable CLI**: `lin check --format json`, `lin build --format json`, `lin test --format json`, `lin inspect --format json`, `lin targets --format json`, `lin doc --format llms`, `lin mcp`.
 
-## Module `src` [Requires: `HAS_NET`]
+## Module `db`
 High-level `Database` handle wrapping driver connection acquisition, limits, and `WithTx`.
 - `pub struct Database { /* private fields */ }` — Unified database handle compatible with custom drivers, `MockDriver`, MySQL, and PostgreSQL.
 - `pub fun Database.FromDriver(dialect: DbDialect, driverName: String, acquireFn: Func()->Result[dyn DbConn,DbError], limits: DbLimits) -> Database` — Wraps a custom connection factory into a `Database` handle.
@@ -68,35 +68,6 @@ High-level `Database` handle wrapping driver connection acquisition, limits, and
 - `pub fun MockDriver.Acquire(self) -> Result[dyn DbConn,DbError]` — Acquires a `dyn DbConn` backed by this driver.
 - `pub fun MockDriver.Database(self) -> Database` — Builds a `Database` handle backed by this mock driver using default limits.
 - `pub fun MockDriver.DatabaseWithLimits(self, limits: DbLimits) -> Database` — Builds a `Database` handle backed by this mock driver with explicit limits.
-- `pub fun MysqlTypeName(columnType: U8) -> String` — Converts a MySQL wire column type code into a readable type name.
-- `pub fun DbValueToMysql(v: DbValue) -> mysql.MysqlValue` — Converts a `DbValue` into a `mysql.MysqlValue`.
-- `pub fun MysqlValueToDb(v: mysql.MysqlValue) -> DbValue` — Converts a `mysql.MysqlValue` into a `DbValue`.
-- `pub fun ConvertMysqlParams(params: List[DbValue]) -> List[mysql.MysqlValue]` — Pre-allocates and converts a slice of `DbValue` parameters into `List[mysql.MysqlValue]`.
-- `pub fun ConvertMysqlResult(res: mysql.QueryResult, limits: DbLimits) -> Result[QueryResult,DbError]` — Converts a `mysql.QueryResult` into a unified `QueryResult`, sharing one column index across rows.
-- `pub fun ConvertMysqlExecResult(res: mysql.ExecResult) -> ExecResult` — Converts a `mysql.ExecResult` into a unified `ExecResult`.
-- `pub fun MapMysqlError(err: mysql.MysqlError) -> DbError` — Maps a `mysql.MysqlError` into a structured `DbError`.
-- `pub fun MysqlPoolConn.QueryParams(self, sql: String, params: List[DbValue]) -> Result[QueryResult,DbError]`
-- `pub fun MysqlPoolConn.ExecParams(self, sql: String, params: List[DbValue]) -> Result[ExecResult,DbError]`
-- `pub fun MysqlPoolConn.Begin(self) -> Result[Unit,DbError]`
-- `pub fun MysqlPoolConn.Commit(self) -> Result[Unit,DbError]`
-- `pub fun MysqlPoolConn.Rollback(self) -> Result[Unit,DbError]`
-- `pub fun MysqlPoolConn.Close(self)`
-- `pub fun Database.OpenMysql(dsn: String, maxOpen: I64, maxIdle: I64) -> Result[Database,DbError]` — Opens a MySQL-backed `Database` using `mysql.MysqlPool.FromDsnWithLimits`.
-- `pub fun PgOidTypeName(typeOid: I32) -> String` — Maps a PostgreSQL type OID to a readable type name.
-- `pub fun PgArrayToJson(items: List[postgres.PgValue]) -> String` — Renders a `postgres.PgValue.Array` payload as deterministic JSON text.
-- `pub fun DbValueToPg(v: DbValue) -> postgres.PgValue` — Converts a `DbValue` into a `postgres.PgValue`.
-- `pub fun PgValueToDb(v: postgres.PgValue) -> DbValue` — Converts a `postgres.PgValue` into a `DbValue`.
-- `pub fun ConvertPgParams(params: List[DbValue]) -> List[postgres.PgValue]` — Pre-allocates and converts `List[DbValue]` into `List[postgres.PgValue]`.
-- `pub fun ConvertPgResult(res: postgres.QueryResult, limits: DbLimits) -> Result[QueryResult,DbError]` — Converts a `postgres.QueryResult` into a unified `QueryResult`, sharing one column index across rows.
-- `pub fun ConvertPgExecResult(res: postgres.QueryResult) -> ExecResult` — Converts a `postgres.QueryResult` returned by an exec command into an `ExecResult`.
-- `pub fun MapPgError(err: postgres.PgError) -> DbError` — Maps a `postgres.PgError` into a structured `DbError` using SQLSTATE classes.
-- `pub fun PgPoolConn.QueryParams(self, sql: String, params: List[DbValue]) -> Result[QueryResult,DbError]`
-- `pub fun PgPoolConn.ExecParams(self, sql: String, params: List[DbValue]) -> Result[ExecResult,DbError]`
-- `pub fun PgPoolConn.Begin(self) -> Result[Unit,DbError]`
-- `pub fun PgPoolConn.Commit(self) -> Result[Unit,DbError]`
-- `pub fun PgPoolConn.Rollback(self) -> Result[Unit,DbError]`
-- `pub fun PgPoolConn.Close(self)`
-- `pub fun Database.OpenPostgres(url: String, maxConns: I64, maxIdle: I64) -> Result[Database,DbError]` — Opens a PostgreSQL-backed `Database` using `postgres.PgPool.NewWithIdle`.
 - `pub struct Tx { /* private fields */ }` — Active database transaction backed by boxed state and a `Channel[Bool](1)` lock.
 - `pub fun Tx.New(conn: dyn DbConn, limits: DbLimits) -> Tx` — Wraps an already-begun `DbConn` into a `Tx` handle.
 - `pub fun Tx.IsClosed(self) -> Bool` — Returns `true` if this transaction has been closed (committed, rolled back, or finalized).

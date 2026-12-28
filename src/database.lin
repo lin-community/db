@@ -12,7 +12,12 @@ pub struct Database {
 
 def Database {
 	/// Wraps a custom connection factory into a `Database` handle.
-	pub fun FromDriver(dialect: DbDialect, driverName: String, acquireFn: () -> dyn DbConn ! DbError, limits: DbLimits) -> Database {
+	pub fun FromDriver(
+		dialect: DbDialect,
+		driverName: String,
+		acquireFn: () -> dyn DbConn ! DbError,
+		limits: DbLimits,
+	) -> Database {
 		Database{
 			dialect: dialect
 			driverName: driverName

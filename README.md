@@ -8,11 +8,10 @@ Pure-Lin unified database abstraction layer modeled after Go's `database/sql` an
 - **Structured Errors**: `DbErrorKind` (`Connect`, `Auth`, `Query`, `Constraint`, `NotFound`, `TxClosed`, `ConnClosed`, `TypeMismatch`, `Timeout`, `LimitExceeded`, `InvalidConfig`, `Io`) and `DbError` preserving driver error codes / SQLSTATE.
 - **Driver Trait**: `DbConn` with `self` receivers (never `var self`), guarding mutable connection state behind boxed state and capacity-1 `Channel[Bool]` semaphores.
 - **Transactions & Savepoints**: `Tx` (`Query`, `Exec`, `QueryBuilt`, `ExecBuilt`, `Savepoint`, `ReleaseSavepoint`, `RollbackTo`, `Commit`, `Rollback`). Post-commit `Rollback` is a safe no-op; savepoint identifiers are strictly validated against `[A-Za-z_][A-Za-z0-9_]{0,63}`.
-- **High-Level `Database` Handle**: `OpenMysql`, `OpenPostgres`, `FromDriver`, `Query`, `Exec`, `QueryBuilt`, `ExecBuilt`, and `WithTx` (auto-commit on `.Ok`, auto-rollback on `.Err` or panic via `recover`, lock-free callback execution).
-- **Driver Adapters**:
-  - `lin-community/sql-builder` (`sql_builder.BuiltSql` & `SqlParam` conversion with exact pre-allocation).
-  - `lin-community/mysql` (`MysqlPool` adapter, `MysqlValue.Uint` maps to `DbValue.Int` when `<= I64::MAX` and decimal `DbValue.Text` otherwise).
-  - `lin-community/postgres` (`PgPool` adapter, `PgValue.Json`/`Timestamp`/`Numeric`/`Uuid` map to `DbValue.Text`; `PgValue.Array` maps to deterministic JSON text).
+- **High-Level `Database` Handle**: `FromDriver`, `Query`, `Exec`, `QueryBuilt`, `ExecBuilt`, and `WithTx` (auto-commit on `.Ok`, auto-rollback on `.Err` or panic via `recover`, lock-free callback execution).
+- **Driver-Inverted Architecture (since `0.2.0`)**:
+  - `db` only depends on `lin-community/sql-builder` (`sql_builder.BuiltSql` & `SqlParam` conversion with exact pre-allocation) and never pulls concrete network drivers or TLS stacks into downstream consumers.
+  - Concrete drivers (`lin-community/mysql >=0.3.0`, `lin-community/postgres >=0.3.0`, or custom drivers) implement `db.DbConn` and expose `OpenDatabase(...)` / `WrapPool(...)` backed by `db.Database.FromDriver`.
 - **Built-in `MockDriver`**: Thread-safe deterministic in-memory driver for offline unit tests, concurrency tests, and benchmarks.
 
 ## Installation
@@ -21,7 +20,7 @@ Add `db` to `lin.toml`:
 
 ```toml
 [dependencies]
-"lin-community/db" = ">=0.1.0"
+"lin-community/db" = ">=0.2.0"
 ```
 
 ## Quick Start
@@ -67,14 +66,18 @@ fun Example() -> Unit ! db.DbError {
 
 ## Opening Real Pools
 
+Since `0.2.0`, driver adapters live in the concrete driver packages so applications only depend on the driver(s) they actually use:
+
 ```lin
 import db
+import mysql
+import postgres
 
-// MySQL (requires network target)
-let mysqlDb = try db.Database.OpenMysql("mysql://user:pass@127.0.0.1:3306/app", 8, 4)
+// MySQL via lin-community/mysql >=0.3.0 (requires network target)
+let mysqlDb: db.Database = try mysql.OpenDatabase("mysql://user:pass@127.0.0.1:3306/app", 8, 4)
 
-// PostgreSQL (requires network target)
-let pgDb = try db.Database.OpenPostgres("postgres://user:pass@127.0.0.1:5432/app", 8, 4)
+// PostgreSQL via lin-community/postgres >=0.3.0 (requires network target)
+let pgDb: db.Database = try postgres.OpenDatabase("postgres://user:pass@127.0.0.1:5432/app", 8, 4)
 ```
 
 ## Performance Baselines
