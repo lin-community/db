@@ -16,7 +16,7 @@ struct TxState {
 /// or second commit after the transaction is closed returns `DbErrorKind.TxClosed`.
 pub struct Tx {
 	state: ^TxState
-	lock: Channel[Bool]
+	lock: DbLock
 }
 
 def Tx {

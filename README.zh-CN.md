@@ -8,7 +8,8 @@
 - **结构化错误体系**：`DbErrorKind` 覆盖 `Connect`、`Auth`、`Query`、`Constraint`、`NotFound`、`TxClosed`、`ConnClosed`、`TypeMismatch`、`Timeout`、`LimitExceeded`、`InvalidConfig` 与 `Io`，`DbError` 保留底层驱动错误码或 SQLSTATE。
 - **统一的 `DbConn` Trait**：所有方法统一采用 `self` 接收者（禁用 `var self`），具体实现将可变状态放入堆箱 `^T` 并配合容量为 1 的 `Channel[Bool]` 信号量保护。
 - **事务与保存点（`Tx`）**：支持 `Query`、`Exec`、`QueryBuilt`、`ExecBuilt`、`Savepoint`、`ReleaseSavepoint`、`RollbackTo`、`Commit` 与 `Rollback`。`Commit` 后再调用 `Rollback` 为安全 no-op；保存点名称严格校验 `[A-Za-z_][A-Za-z0-9_]{0,63}` 以防 SQL 注入。
-- **高层 `Database` 句柄**：提供 `FromDriver`、`Query`、`Exec`、`QueryBuilt`、`ExecBuilt` 与 `WithTx`（`.Ok` 自动提交，`.Err` 或 panic 经 `recover` 捕获后自动回滚并重抛，用户回调全程在锁外执行）。
+- **高层 `Database` 句柄**：提供 `FromDriver`、`FromPool`、`Query`、`Exec`、`QueryBuilt`、`ExecBuilt`、`WithConn`、`WithTx`（`.Ok` 自动提交，`.Err` 或 panic 经 `recover` 捕获后自动回滚并重抛，用户回调全程在锁外执行）、`Pool`、`PoolStats` 与 `Close`。
+- **有界线程安全连接池（`ConnectionPool`）**：支持 `PoolConfig`（`maxOpen`/`maxIdle`/`idleTimeoutMs`/`maxLifetimeMs`/`acquireTimeoutMs`/`healthCheckOnAcquire`）、无忙等 FIFO 等待交接、空闲与最大寿命驱逐、取出前健康检查（默认 `SELECT 1` 或自定义校验钩子）、RAII `PooledConn` / `WithConn` / `WithTx`、实时 `PoolStats` 指标与优雅 `Close()`。
 - **依赖倒置架构（自 `0.2.0` 起）**：
   - `db` 仅依赖 `lin-community/sql-builder`（预分配转换 `sql_builder.BuiltSql` 与 `SqlParam`），不反向硬依赖具体网络驱动或 TLS 栈。
   - 具体数据库驱动（`lin-community/mysql >=0.3.0`、`lin-community/postgres >=0.3.0` 或自定义驱动）实现 `db.DbConn` 并通过 `db.Database.FromDriver` 提供 `OpenDatabase(...)` / `WrapPool(...)`。
@@ -82,16 +83,16 @@ let pgDb: db.Database = try postgres.OpenDatabase("postgres://user:pass@127.0.0.
 
 ## 性能基线（Performance Baselines）
 
-在 `Lin 0.20.2`（`aarch64-macos`，无并发争抢）下执行 `lin bench . --samples 5 --time 200ms` 实测结果：
+在 `Lin 0.22.0-dev`（`aarch64-macos`，无并发争抢）下执行 `lin bench --samples 5 .` 实测结果：
 
 | 基准用例 | 中位数 (Median) | 均值 (Mean) | B/op | allocs/op |
 |---|---:|---:|---:|---:|
-| `BenchConvertParams100` | `20.4 us` | `20.1 us` | `2.7 KB` | `2` |
-| `BenchRowLookupByName1k` | `841.4 us` | `863.6 us` | `0 B` | `0` |
-| `BenchQueryBuiltMock100Rows` | `30.6 us` | `30.3 us` | `309 B` | `8` |
-| `BenchWithTxCommit` | `30.5 us` | `32.0 us` | `444 B` | `11` |
-
-说明：`BenchRowLookupByName1k` 执行 1,000 次 O(1) `Map[String, I64]` 按名查找且实现零堆分配；耗时主要受 `Lin 0.20.2` 字符串键哈希查找开销影响。
+| `BenchConvertParams100` | `2.0 us` | `2.1 us` | `2.7 KB` | `2` |
+| `BenchRowLookupByName1k` | `69.8 us` | `70.1 us` | `0 B` | `0` |
+| `BenchQueryBuiltMock100Rows` | `1.5 us` | `1.5 us` | `305 B` | `8` |
+| `BenchWithTxCommit` | `2.3 us` | `2.4 us` | `445 B` | `11` |
+| `BenchPoolAcquireRelease` | `238.0 ns` | `238.5 ns` | `0 B` | `0` |
+| `BenchPoolWithConn` | `284.0 ns` | `283.6 ns` | `0 B` | `0` |
 
 ## 已知限制（Known Limitations）
 

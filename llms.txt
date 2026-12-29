@@ -13,13 +13,18 @@
 - **Attributes & Testing**: `@Test fun TestFoo(t: ^testing.Test)`, `@Bench fun BenchFoo(b: ^testing.Bench)`, `@Derive(.Ord, .ToString)`, `@When(BuildTarget.OS == .Windows)`, `@file:When(...)`, `@Embed("file")`, `@Extern("sym", abi: "c")`.
 - **Machine-Readable CLI**: `lin check --format json`, `lin build --format json`, `lin test --format json`, `lin inspect --format json`, `lin targets --format json`, `lin doc --format llms`, `lin mcp`.
 
-## Module `db`
+## Module `db` [Requires: `HAS_THREADS`]
 High-level `Database` handle wrapping driver connection acquisition, limits, and `WithTx`.
-- `pub struct Database { /* private fields */ }` — Unified database handle compatible with custom drivers, `MockDriver`, MySQL, and PostgreSQL.
+- `pub struct Database { /* private fields */ }` — Unified database handle compatible with custom drivers, `ConnectionPool`, `MockDriver`, MySQL, and PostgreSQL.
 - `pub fun Database.FromDriver(dialect: DbDialect, driverName: String, acquireFn: Func()->Result[dyn DbConn,DbError], limits: DbLimits) -> Database` — Wraps a custom connection factory into a `Database` handle.
+- `pub fun Database.FromPool(dialect: DbDialect, driverName: String, pool: ConnectionPool, limits: DbLimits) -> Database` — Wraps a `ConnectionPool` into a `Database` handle without changing any existing `Database` APIs.
 - `pub fun Database.Dialect(self) -> DbDialect` — Returns the configured SQL dialect.
 - `pub fun Database.DriverName(self) -> String` — Returns the driver name string.
 - `pub fun Database.Limits(self) -> DbLimits` — Returns the configured safety budgets.
+- `pub fun Database.Pool(self) -> Option[ConnectionPool]` — Returns the underlying `ConnectionPool` if this `Database` was created via `Database.FromPool`.
+- `pub fun Database.PoolStats(self) -> Option[PoolStats]` — Returns a live `PoolStats` snapshot if this `Database` is backed by a `ConnectionPool`.
+- `pub fun Database.Close(self)` — Gracefully closes the underlying `ConnectionPool` if backed by one (no-op for unpooled handles).
+- `pub fun Database.WithConn[T](self, fn: Func(dyn DbConn)->Result[T,DbError]) -> Result[T,DbError]` — Acquires a connection (from the pool when pooled), runs `fn`, and closes/releases it automatically.
 - `pub fun Database.Query(self, sql: String, params: List[DbValue]) -> Result[QueryResult,DbError]` — Executes a parameterized query using an acquired connection and returns all rows.
 - `pub fun Database.Exec(self, sql: String, params: List[DbValue]) -> Result[ExecResult,DbError]` — Executes a parameterized command using an acquired connection.
 - `pub fun Database.QueryBuilt(self, built: sql_builder.BuiltSql) -> Result[QueryResult,DbError]` — Executes a `sql_builder.BuiltSql` query using an acquired connection.
@@ -68,6 +73,33 @@ High-level `Database` handle wrapping driver connection acquisition, limits, and
 - `pub fun MockDriver.Acquire(self) -> Result[dyn DbConn,DbError]` — Acquires a `dyn DbConn` backed by this driver.
 - `pub fun MockDriver.Database(self) -> Database` — Builds a `Database` handle backed by this mock driver using default limits.
 - `pub fun MockDriver.DatabaseWithLimits(self, limits: DbLimits) -> Database` — Builds a `Database` handle backed by this mock driver with explicit limits.
+- `pub struct PoolConfig { pub maxOpen: I64 pub maxIdle: I64 pub idleTimeoutMs: I64 pub maxLifetimeMs: I64 pub acquireTimeoutMs: I64 pub healthCheckOnAcquire: Bool }` — Configuration controlling `ConnectionPool` capacity, lifetimes, timeouts, and health checks.
+- `pub fun PoolConfig.Default() -> PoolConfig` — Returns default pool settings (`maxOpen=16`, `maxIdle=8`, `idleTimeoutMs=300000`, `maxLifetimeMs=1800000`, `acquireTimeoutMs=5000`).
+- `pub fun PoolConfig.Validate(self) -> Result[Unit,DbError]` — Validates that all pool configuration values are well-formed.
+- `pub struct PoolStats { pub open: I64 pub inUse: I64 pub idle: I64 pub waitCount: I64 pub waitTimeoutCount: I64 pub maxLifetimeClosed: I64 pub idleClosed: I64 pub healthCheckFailed: I64 }` — Live telemetry snapshot returned by `ConnectionPool.Stats()`.
+- `pub struct ConnectionPool { /* private fields */ }` — Bounded, thread-safe connection pool with waiter queuing, lifetime/idle eviction,
+- `pub struct PooledConn { /* private fields */ }` — RAII-style checked-out pooled connection handle implementing `DbConn`.
+- `pub fun PooledConn.IsClosed(self) -> Bool` — Returns `true` if this handle has already been released or discarded.
+- `pub fun PooledConn.Release(self)` — Returns this connection to the pool (idempotent).
+- `pub fun PooledConn.Discard(self)` — Discards and closes the underlying connection instead of returning it to the pool (idempotent).
+- `pub fun PooledConn.QueryParams(self, sql: String, params: List[DbValue]) -> Result[QueryResult,DbError]`
+- `pub fun PooledConn.ExecParams(self, sql: String, params: List[DbValue]) -> Result[ExecResult,DbError]`
+- `pub fun PooledConn.Begin(self) -> Result[Unit,DbError]`
+- `pub fun PooledConn.Commit(self) -> Result[Unit,DbError]`
+- `pub fun PooledConn.Rollback(self) -> Result[Unit,DbError]`
+- `pub fun PooledConn.Close(self)` — Returns this connection to the pool (idempotent; implements `DbConn.Close`).
+- `pub fun ConnectionPool.New(connFactory: Func()->Result[dyn DbConn,DbError], config: PoolConfig) -> Result[ConnectionPool,DbError]` — Creates a new bounded `ConnectionPool` wrapping `connFactory`.
+- `pub fun ConnectionPool.NewWithHealthCheck(connFactory: Func()->Result[dyn DbConn,DbError], config: PoolConfig, healthCheck: Func(dyn DbConn)->Bool) -> Result[ConnectionPool,DbError]` — Creates a new bounded `ConnectionPool` with a custom pre-checkout health-check hook.
+- `pub fun ConnectionPool.Config(self) -> PoolConfig` — Returns the effective configuration of this pool.
+- `pub fun ConnectionPool.IsClosed(self) -> Bool` — Returns `true` if `Close()` has been called on this pool.
+- `pub fun ConnectionPool.Stats(self) -> PoolStats` — Returns a thread-safe live snapshot of pool telemetry counters.
+- `pub fun ConnectionPool.TryAcquire(self) -> Result[Option[PooledConn],DbError]` — Attempts to acquire a connection without blocking.
+- `pub fun ConnectionPool.Acquire(self) -> Result[PooledConn,DbError]` — Acquires a connection from the pool, waiting up to `acquireTimeoutMs` if `maxOpen` is reached.
+- `pub fun ConnectionPool.EvictIdle(self) -> I64` — Evicts all currently idle connections that have exceeded `idleTimeoutMs` or `maxLifetimeMs`.
+- `pub fun ConnectionPool.WithConn[T](self, fn: Func(PooledConn)->Result[T,DbError]) -> Result[T,DbError]` — Acquires a pooled connection, passes it to `fn`, and automatically returns it on return or panic.
+- `pub fun ConnectionPool.WithTx(self, fn: Func(Tx)->Result[Unit,DbError]) -> Result[Unit,DbError]` — Runs `fn` inside a database transaction using a pooled connection and default `DbLimits`.
+- `pub fun ConnectionPool.WithTxWithLimits(self, limits: DbLimits, fn: Func(Tx)->Result[Unit,DbError]) -> Result[Unit,DbError]` — Runs `fn` inside a database transaction using a pooled connection and explicit `DbLimits`.
+- `pub fun ConnectionPool.Close(self)` — Gracefully closes the pool (idempotent).
 - `pub struct Tx { /* private fields */ }` — Active database transaction backed by boxed state and a `Channel[Bool](1)` lock.
 - `pub fun Tx.New(conn: dyn DbConn, limits: DbLimits) -> Tx` — Wraps an already-begun `DbConn` into a `Tx` handle.
 - `pub fun Tx.IsClosed(self) -> Bool` — Returns `true` if this transaction has been closed (committed, rolled back, or finalized).

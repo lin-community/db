@@ -1,0 +1,982 @@
+//! Bounded, thread-safe database connection pool (`ConnectionPool`, `PoolConfig`, `PoolStats`, `PooledConn`).
+
+import core.math
+import std.time
+
+/// Configuration controlling `ConnectionPool` capacity, lifetimes, timeouts, and health checks.
+pub struct PoolConfig {
+	/// Maximum number of simultaneously open connections (default `16`, must be `> 0`).
+	pub maxOpen: I64 = 16
+	/// Maximum number of idle connections retained in the pool (default `8`, clamped to `maxOpen`).
+	pub maxIdle: I64 = 8
+	/// Idle eviction threshold in milliseconds (`0` disables idle timeout; default 5 minutes).
+	pub idleTimeoutMs: I64 = 300000
+	/// Maximum total connection lifetime in milliseconds (`0` disables max lifetime; default 30 minutes).
+	pub maxLifetimeMs: I64 = 1800000
+	/// Maximum time in milliseconds `Acquire` waits when `maxOpen` is reached (`0` waits until available or closed).
+	pub acquireTimeoutMs: I64 = 5000
+	/// Whether idle connections are validated before checkout (`SELECT 1` or custom health check hook).
+	pub healthCheckOnAcquire: Bool = false
+}
+
+def PoolConfig {
+	/// Returns default pool settings (`maxOpen=16`, `maxIdle=8`, `idleTimeoutMs=300000`, `maxLifetimeMs=1800000`, `acquireTimeoutMs=5000`).
+	pub fun Default() -> PoolConfig {
+		PoolConfig{}
+	}
+
+	/// Validates that all pool configuration values are well-formed.
+	pub fun Validate(self) -> Unit ! DbError {
+		if self.maxOpen <= 0 {
+			return .Err(DbError.InvalidConfig("db: pool maxOpen must be positive"))
+		}
+		if self.maxIdle < 0 {
+			return .Err(DbError.InvalidConfig("db: pool maxIdle must be non-negative"))
+		}
+		if self.idleTimeoutMs < 0 {
+			return .Err(DbError.InvalidConfig("db: pool idleTimeoutMs must be non-negative"))
+		}
+		if self.maxLifetimeMs < 0 {
+			return .Err(DbError.InvalidConfig("db: pool maxLifetimeMs must be non-negative"))
+		}
+		if self.acquireTimeoutMs < 0 {
+			return .Err(DbError.InvalidConfig("db: pool acquireTimeoutMs must be non-negative"))
+		}
+		.Ok(.())
+	}
+}
+
+/// Live telemetry snapshot returned by `ConnectionPool.Stats()`.
+pub struct PoolStats {
+	pub open: I64 = 0
+	pub inUse: I64 = 0
+	pub idle: I64 = 0
+	pub waitCount: I64 = 0
+	pub waitTimeoutCount: I64 = 0
+	pub maxLifetimeClosed: I64 = 0
+	pub idleClosed: I64 = 0
+	pub healthCheckFailed: I64 = 0
+}
+
+enum WaitOutcome {
+	Conn(^PoolSlot)
+	Slot
+	Closed
+}
+
+enum WaitResult {
+	GotConn(^PoolSlot)
+	GotSlot
+	PoolClosed
+	TimedOut
+}
+
+struct PoolSlot {
+	conn: dyn DbConn
+	createdAtMs: I64
+	lastUsedAtMs: I64
+	gen: SlotGen
+	tainted: Bool
+	inTx: Bool
+}
+
+struct PoolState {
+	connFactory: () -> dyn DbConn ! DbError
+	healthCheckFn: ?((dyn DbConn) -> Bool)
+	clockMsFn: ?(() -> I64)
+	config: PoolConfig
+	effectiveMaxIdle: I64
+	idle: List[^PoolSlot]
+	waiters: List[^PoolWaiter]
+	waitHead: I64
+	open: I64
+	inUse: I64
+	waitCount: I64
+	waitTimeoutCount: I64
+	maxLifetimeClosed: I64
+	idleClosed: I64
+	healthCheckFailed: I64
+	closed: Bool
+}
+
+/// Bounded, thread-safe connection pool with waiter queuing, lifetime/idle eviction,
+/// pre-checkout health checks, live `PoolStats`, and graceful `Close()`.
+pub struct ConnectionPool {
+	state: ^PoolState
+	lock: DbLock
+}
+
+/// RAII-style checked-out pooled connection handle implementing `DbConn`.
+///
+/// Calling `Close()` or `Release()` returns the underlying connection to the pool
+/// (or discards it if tainted or left inside an uncommitted transaction).
+/// Safe to call `Close()` / `Release()` / `Discard()` multiple times (idempotent).
+pub struct PooledConn {
+	pool: ConnectionPool
+	slot: ^PoolSlot
+	generation: I64
+}
+
+fun SystemNowMs() -> I64 {
+	time.NowNanos() / 1000000
+}
+
+/// Overflow-safe elapsed expiration check (`nowMs - sinceMs >= limitMs`).
+fun IsExpiredMs(nowMs: I64, sinceMs: I64, limitMs: I64) -> Bool {
+	if limitMs <= 0 {
+		return false
+	}
+	if nowMs <= sinceMs {
+		return false
+	}
+	nowMs.SaturatingSub(sinceMs) >= limitMs
+}
+
+/// Overflow-safe remaining timeout computation in milliseconds.
+fun RemainingMs(startMs: I64, nowMs: I64, timeoutMs: I64) -> I64 {
+	if timeoutMs <= 0 {
+		return 0
+	}
+	if nowMs <= startMs {
+		return timeoutMs
+	}
+	let elapsed = nowMs.SaturatingSub(startMs)
+	if elapsed >= timeoutMs {
+		return 0
+	}
+	timeoutMs - elapsed
+}
+
+fun IsConnectionFatal(kind: DbErrorKind) -> Bool {
+	match kind {
+		.Connect => true
+		.ConnClosed => true
+		.Io => true
+		_ => false
+	}
+}
+
+fun DefaultHealthCheck(conn: dyn DbConn) -> Bool {
+	match conn.QueryParams("SELECT 1", []) {
+		.Ok(_) => true
+		.Err(_) => false
+	}
+}
+
+fun RunHealthCheck(conn: dyn DbConn, customFn: ?((dyn DbConn) -> Bool)) -> Bool {
+	let res = recover {
+		match customFn {
+			.Some(fn) => fn(conn)
+			.None => DefaultHealthCheck(conn)
+		}
+	}
+	match res {
+		.Ok(ok) => ok
+		.Err(_) => false
+	}
+}
+
+fun CloseConnList(conns: List[dyn DbConn]) {
+	var i: I64 = 0
+	for i < conns.Len() {
+		conns[i].Close()
+		i += 1
+	}
+}
+
+fun CompactWaiters(st: ^PoolState) {
+	if (*st).waitHead >= (*st).waiters.Len() {
+		(*st).waiters.Clear()
+		(*st).waitHead = 0
+		return
+	}
+	if (*st).waitHead >= 32 && (*st).waitHead * 2 >= (*st).waiters.Len() {
+		let rem = (*st).waiters.Len() - (*st).waitHead
+		var i: I64 = 0
+		for i < rem {
+			(*st).waiters.Set(i, (*st).waiters[(*st).waitHead + i])
+			i += 1
+		}
+		for (*st).waiters.Len() > rem {
+			_ = (*st).waiters.Pop()
+		}
+		(*st).waitHead = 0
+	}
+}
+
+fun PruneCancelledWaiters(st: ^PoolState) {
+	for (*st).waitHead < (*st).waiters.Len() {
+		let w = (*st).waiters[(*st).waitHead]
+		if !(*w).cancelled && !(*w).delivered {
+			break
+		}
+		(*st).waitHead += 1
+	}
+	CompactWaiters(st)
+}
+
+fun PopLiveWaiter(st: ^PoolState) -> ?^PoolWaiter {
+	for (*st).waitHead < (*st).waiters.Len() {
+		let w = (*st).waiters[(*st).waitHead]
+		(*st).waitHead += 1
+		CompactWaiters(st)
+		if !(*w).cancelled && !(*w).delivered {
+			return .Some(w)
+		}
+	}
+	.None
+}
+
+def PooledConn {
+	/// Returns `true` if this handle has already been released or discarded.
+	pub fun IsClosed(self) -> Bool {
+		SlotGenLoad(self.slot) != self.generation
+	}
+
+	/// Returns this connection to the pool (idempotent).
+	///
+	/// If the connection experienced a fatal error or was left in an open transaction,
+	/// it is discarded and closed instead of being returned to the idle pool.
+	pub fun Release(self) {
+		self.pool.ReturnSlot(self.slot, self.generation, false)
+	}
+
+	/// Discards and closes the underlying connection instead of returning it to the pool (idempotent).
+	pub fun Discard(self) {
+		self.pool.ReturnSlot(self.slot, self.generation, true)
+	}
+}
+
+def PooledConn: DbConn {
+	pub fun QueryParams(self, sql: String, params: List[DbValue]) -> QueryResult ! DbError {
+		if SlotGenLoad(self.slot) != self.generation {
+			return .Err(DbError.ConnClosed("db: pooled connection is released"))
+		}
+		match (*self.slot).conn.QueryParams(sql, params) {
+			.Ok(r) => .Ok(r)
+			.Err(e) => {
+				if IsConnectionFatal(e.kind) {
+					(*self.slot).tainted = true
+				}
+				.Err(e)
+			}
+		}
+	}
+
+	pub fun ExecParams(self, sql: String, params: List[DbValue]) -> ExecResult ! DbError {
+		if SlotGenLoad(self.slot) != self.generation {
+			return .Err(DbError.ConnClosed("db: pooled connection is released"))
+		}
+		match (*self.slot).conn.ExecParams(sql, params) {
+			.Ok(r) => .Ok(r)
+			.Err(e) => {
+				if IsConnectionFatal(e.kind) {
+					(*self.slot).tainted = true
+				}
+				.Err(e)
+			}
+		}
+	}
+
+	pub fun Begin(self) -> Unit ! DbError {
+		if SlotGenLoad(self.slot) != self.generation {
+			return .Err(DbError.ConnClosed("db: pooled connection is released"))
+		}
+		match (*self.slot).conn.Begin() {
+			.Ok(_) => {
+				(*self.slot).inTx = true
+				.Ok(.())
+			}
+			.Err(e) => {
+				(*self.slot).tainted = true
+				.Err(e)
+			}
+		}
+	}
+
+	pub fun Commit(self) -> Unit ! DbError {
+		if SlotGenLoad(self.slot) != self.generation {
+			return .Err(DbError.ConnClosed("db: pooled connection is released"))
+		}
+		match (*self.slot).conn.Commit() {
+			.Ok(_) => {
+				(*self.slot).inTx = false
+				.Ok(.())
+			}
+			.Err(e) => {
+				(*self.slot).tainted = true
+				.Err(e)
+			}
+		}
+	}
+
+	pub fun Rollback(self) -> Unit ! DbError {
+		if SlotGenLoad(self.slot) != self.generation {
+			return .Err(DbError.ConnClosed("db: pooled connection is released"))
+		}
+		match (*self.slot).conn.Rollback() {
+			.Ok(_) => {
+				(*self.slot).inTx = false
+				.Ok(.())
+			}
+			.Err(e) => {
+				(*self.slot).tainted = true
+				.Err(e)
+			}
+		}
+	}
+
+	/// Returns this connection to the pool (idempotent; implements `DbConn.Close`).
+	pub fun Close(self) {
+		self.Release()
+	}
+}
+
+def ConnectionPool {
+	/// Creates a new bounded `ConnectionPool` wrapping `connFactory`.
+	pub fun New(connFactory: () -> dyn DbConn ! DbError, config: PoolConfig) -> ConnectionPool ! DbError {
+		ConnectionPool.NewInternal(connFactory, config, .None, .None)
+	}
+
+	/// Creates a new bounded `ConnectionPool` with a custom pre-checkout health-check hook.
+	pub fun NewWithHealthCheck(
+		connFactory: () -> dyn DbConn ! DbError,
+		config: PoolConfig,
+		healthCheck: (dyn DbConn) -> Bool,
+	) -> ConnectionPool ! DbError {
+		ConnectionPool.NewInternal(connFactory, config, .Some(healthCheck), .None)
+	}
+
+	/// Internal constructor supporting optional custom health check and deterministic test clock.
+	fun NewInternal(
+		connFactory: () -> dyn DbConn ! DbError,
+		config: PoolConfig,
+		healthCheck: ?((dyn DbConn) -> Bool),
+		clockMs: ?(() -> I64),
+	) -> ConnectionPool ! DbError {
+		try config.Validate()
+		let effMaxIdle = if config.maxIdle > config.maxOpen {
+			config.maxOpen
+		} else {
+			config.maxIdle
+		}
+		let effConfig = PoolConfig{
+			maxOpen: config.maxOpen
+			maxIdle: effMaxIdle
+			idleTimeoutMs: config.idleTimeoutMs
+			maxLifetimeMs: config.maxLifetimeMs
+			acquireTimeoutMs: config.acquireTimeoutMs
+			healthCheckOnAcquire: config.healthCheckOnAcquire
+		}
+		let st = box PoolState{
+			connFactory: connFactory
+			healthCheckFn: healthCheck
+			clockMsFn: clockMs
+			config: effConfig
+			effectiveMaxIdle: effMaxIdle
+			idle: List[^PoolSlot].WithCapacity(effMaxIdle)
+			waiters: []
+			waitHead: 0
+			open: 0
+			inUse: 0
+			waitCount: 0
+			waitTimeoutCount: 0
+			maxLifetimeClosed: 0
+			idleClosed: 0
+			healthCheckFailed: 0
+			closed: false
+		}
+		.Ok(ConnectionPool{ state: st; lock: NewLock() })
+	}
+
+	fun NowMs(self) -> I64 {
+		match (*self.state).clockMsFn {
+			.Some(fn) => fn()
+			.None => SystemNowMs()
+		}
+	}
+
+	/// Returns the effective configuration of this pool.
+	pub fun Config(self) -> PoolConfig {
+		(*self.state).config
+	}
+
+	/// Returns `true` if `Close()` has been called on this pool.
+	pub fun IsClosed(self) -> Bool {
+		let lock = self.lock
+		AcquireLock(lock)
+		defer {
+			ReleaseLock(lock)
+		}
+		(*self.state).closed
+	}
+
+	/// Returns a thread-safe live snapshot of pool telemetry counters.
+	pub fun Stats(self) -> PoolStats {
+		let lock = self.lock
+		AcquireLock(lock)
+		defer {
+			ReleaseLock(lock)
+		}
+		let st = self.state
+		PoolStats{
+			open: (*st).open
+			inUse: (*st).inUse
+			idle: (*st).idle.Len()
+			waitCount: (*st).waitCount
+			waitTimeoutCount: (*st).waitTimeoutCount
+			maxLifetimeClosed: (*st).maxLifetimeClosed
+			idleClosed: (*st).idleClosed
+			healthCheckFailed: (*st).healthCheckFailed
+		}
+	}
+
+	/// Attempts to acquire a connection without blocking.
+	///
+	/// Returns `.Ok(.None)` if `maxOpen` has been reached and no idle connection is available.
+	pub fun TryAcquire(self) -> ?PooledConn ! DbError {
+		let st = self.state
+		let cfg = (*st).config
+		let needTime = cfg.idleTimeoutMs > 0 || cfg.maxLifetimeMs > 0
+		let nowMs = if needTime { self.NowMs() } else { 0 }
+		let lock = self.lock
+
+		AcquireLock(lock)
+		if (*st).closed {
+			ReleaseLock(lock)
+			return .Err(DbError.ConnClosed("db: connection pool is closed"))
+		}
+
+		var expiredConns: ?List[dyn DbConn] = .None
+		var chosen: ?^PoolSlot = .None
+		var chosenGen: I64 = 0
+
+		for (*st).idle.Len() > 0 {
+			let slot = match (*st).idle.Pop() {
+				.Some(s) => s
+				.None => break
+			}
+			if needTime && IsExpiredMs(nowMs, (*slot).createdAtMs, cfg.maxLifetimeMs) {
+				(*st).maxLifetimeClosed += 1
+				(*st).open -= 1
+				expiredConns = AppendToOptionalList(expiredConns, (*slot).conn)
+				continue
+			}
+			if needTime && IsExpiredMs(nowMs, (*slot).lastUsedAtMs, cfg.idleTimeoutMs) {
+				(*st).idleClosed += 1
+				(*st).open -= 1
+				expiredConns = AppendToOptionalList(expiredConns, (*slot).conn)
+				continue
+			}
+			(*st).inUse += 1
+			(*slot).tainted = false
+			(*slot).inTx = false
+			let nextGen = SlotGenLoad(slot) + 1
+			SlotGenStore(slot, nextGen)
+			chosen = .Some(slot)
+			chosenGen = nextGen
+			break
+		}
+
+		if let .Some(slot) = chosen {
+			ReleaseLock(lock)
+			if let .Some(conns) = expiredConns {
+				CloseConnList(conns)
+			}
+			if !cfg.healthCheckOnAcquire {
+				return .Ok(.Some(PooledConn{ pool: self; slot: slot; generation: chosenGen }))
+			}
+			let pc = try self.ValidateOrReplaceSlot(slot, chosenGen, needTime)
+			return .Ok(.Some(pc))
+		}
+
+		if (*st).open < cfg.maxOpen {
+			(*st).open += 1
+			(*st).inUse += 1
+			ReleaseLock(lock)
+			if let .Some(conns) = expiredConns {
+				CloseConnList(conns)
+			}
+			let pc = try self.DialWithReservedSlot()
+			return .Ok(.Some(pc))
+		}
+
+		ReleaseLock(lock)
+		if let .Some(conns) = expiredConns {
+			CloseConnList(conns)
+		}
+		.Ok(.None)
+	}
+
+	/// Acquires a connection from the pool, waiting up to `acquireTimeoutMs` if `maxOpen` is reached.
+	pub fun Acquire(self) -> PooledConn ! DbError {
+		let st = self.state
+		let cfg = (*st).config
+		let needTime = cfg.idleTimeoutMs > 0 || cfg.maxLifetimeMs > 0
+		let startMs = if needTime || cfg.acquireTimeoutMs > 0 {
+			self.NowMs()
+		} else {
+			0
+		}
+		let nowMs = startMs
+		let lock = self.lock
+
+		AcquireLock(lock)
+		if (*st).closed {
+			ReleaseLock(lock)
+			return .Err(DbError.ConnClosed("db: connection pool is closed"))
+		}
+
+		var expiredConns: ?List[dyn DbConn] = .None
+		var chosen: ?^PoolSlot = .None
+		var chosenGen: I64 = 0
+
+		for (*st).idle.Len() > 0 {
+			let slot = match (*st).idle.Pop() {
+				.Some(s) => s
+				.None => break
+			}
+			if needTime && IsExpiredMs(nowMs, (*slot).createdAtMs, cfg.maxLifetimeMs) {
+				(*st).maxLifetimeClosed += 1
+				(*st).open -= 1
+				expiredConns = AppendToOptionalList(expiredConns, (*slot).conn)
+				continue
+			}
+			if needTime && IsExpiredMs(nowMs, (*slot).lastUsedAtMs, cfg.idleTimeoutMs) {
+				(*st).idleClosed += 1
+				(*st).open -= 1
+				expiredConns = AppendToOptionalList(expiredConns, (*slot).conn)
+				continue
+			}
+			(*st).inUse += 1
+			(*slot).tainted = false
+			(*slot).inTx = false
+			let nextGen = SlotGenLoad(slot) + 1
+			SlotGenStore(slot, nextGen)
+			chosen = .Some(slot)
+			chosenGen = nextGen
+			break
+		}
+
+		if let .Some(slot) = chosen {
+			ReleaseLock(lock)
+			if let .Some(conns) = expiredConns {
+				CloseConnList(conns)
+			}
+			if !cfg.healthCheckOnAcquire {
+				return .Ok(PooledConn{ pool: self; slot: slot; generation: chosenGen })
+			}
+			return self.ValidateOrReplaceSlot(slot, chosenGen, needTime)
+		}
+
+		if (*st).open < cfg.maxOpen {
+			(*st).open += 1
+			(*st).inUse += 1
+			ReleaseLock(lock)
+			if let .Some(conns) = expiredConns {
+				CloseConnList(conns)
+			}
+			return self.DialWithReservedSlot()
+		}
+
+		// Saturated: lock is still held; WaitForPoolSlot releases it cleanly.
+		if let .Some(conns) = expiredConns {
+			// Close any evicted connections without holding the lock? Note: open was decremented
+			// for each evicted conn, so we only reach saturation when expiredConns is None.
+			// Still, handle defensively in case maxOpen was somehow reached.
+			ReleaseLock(lock)
+			CloseConnList(conns)
+			return self.Acquire()
+		}
+
+		match WaitForPoolSlot(self, st, lock, startMs, nowMs, cfg.acquireTimeoutMs) {
+			.GotConn(slot) => {
+				let gen = SlotGenLoad(slot)
+				if !needTime && !cfg.healthCheckOnAcquire {
+					return .Ok(PooledConn{ pool: self; slot: slot; generation: gen })
+				}
+				self.ValidateOrReplaceSlot(slot, gen, needTime)
+			}
+			.GotSlot => self.DialWithReservedSlot()
+			.PoolClosed => .Err(DbError.ConnClosed("db: connection pool is closed"))
+			.TimedOut => .Err(DbError.New(.Timeout, "POOL_TIMEOUT", "db: connection pool acquire timed out"))
+		}
+	}
+
+	/// Validates a checked-out idle slot (expiration + health check); if unhealthy or expired,
+	/// closes it and transparently replaces it using the caller's already-reserved slot.
+	fun ValidateOrReplaceSlot(self, initialSlot: ^PoolSlot, initialGen: I64, needTime: Bool) -> PooledConn ! DbError {
+		let st = self.state
+		let cfg = (*st).config
+		let lock = self.lock
+		var slot = initialSlot
+		var gen = initialGen
+
+		for {
+			let nowMs = if needTime { self.NowMs() } else { 0 }
+			var reason: I64 = 0 // 0=ok, 1=maxLifetime, 2=idleTimeout, 3=healthCheckFailed
+			if needTime && IsExpiredMs(nowMs, (*slot).createdAtMs, cfg.maxLifetimeMs) {
+				reason = 1
+			} else if needTime && IsExpiredMs(nowMs, (*slot).lastUsedAtMs, cfg.idleTimeoutMs) {
+				reason = 2
+			} else if cfg.healthCheckOnAcquire {
+				if !RunHealthCheck((*slot).conn, (*st).healthCheckFn) {
+					reason = 3
+				}
+			}
+
+			if reason == 0 {
+				return .Ok(PooledConn{ pool: self; slot: slot; generation: gen })
+			}
+
+			// Close broken/expired connection outside lock.
+			(*slot).conn.Close()
+
+			// Record stat and either pop next idle conn or dial a fresh replacement.
+			AcquireLock(lock)
+			if reason == 1 {
+				(*st).maxLifetimeClosed += 1
+			} else if reason == 2 {
+				(*st).idleClosed += 1
+			} else {
+				(*st).healthCheckFailed += 1
+			}
+
+			if (*st).closed {
+				(*st).open -= 1
+				(*st).inUse -= 1
+				ReleaseLock(lock)
+				return .Err(DbError.ConnClosed("db: connection pool is closed"))
+			}
+
+			if (*st).idle.Len() > 0 {
+				if let .Some(nextSlot) = (*st).idle.Pop() {
+					// Broken conn is gone; adopt nextSlot under our existing inUse reservation.
+					(*st).open -= 1
+					(*nextSlot).tainted = false
+					(*nextSlot).inTx = false
+					let nextGen = SlotGenLoad(nextSlot) + 1
+					SlotGenStore(nextSlot, nextGen)
+					ReleaseLock(lock)
+					slot = nextSlot
+					gen = nextGen
+					continue
+				}
+			}
+
+			// No idle candidates left; keep reserved (open, inUse) slot and dial fresh connection.
+			ReleaseLock(lock)
+			return self.DialWithReservedSlot()
+		}
+		.Err(DbError.ConnClosed("db: connection pool is closed"))
+	}
+
+	/// Dials a fresh connection for a caller that already holds a reserved `(open, inUse)` slot.
+	fun DialWithReservedSlot(self) -> PooledConn ! DbError {
+		let st = self.state
+		let factory = (*st).connFactory
+		let dialRes = recover { factory() }
+		match dialRes {
+			.Err(panicMsg) => {
+				self.ReleaseReservedSlot()
+				panic panicMsg
+			}
+			.Ok(connRes) => {
+				match connRes {
+					.Err(e) => {
+						self.ReleaseReservedSlot()
+						.Err(e)
+					}
+					.Ok(conn) => {
+						let cfg = (*st).config
+						let nowMs = if cfg.idleTimeoutMs > 0 || cfg.maxLifetimeMs > 0 {
+							self.NowMs()
+						} else {
+							0
+						}
+						let slot = box PoolSlot{
+							conn: conn
+							createdAtMs: nowMs
+							lastUsedAtMs: nowMs
+							gen: NewSlotGen(1)
+							tainted: false
+							inTx: false
+						}
+						let lock = self.lock
+						AcquireLock(lock)
+						if (*st).closed {
+							(*st).open -= 1
+							(*st).inUse -= 1
+							ReleaseLock(lock)
+							conn.Close()
+							return .Err(DbError.ConnClosed("db: connection pool is closed"))
+						}
+						ReleaseLock(lock)
+						.Ok(PooledConn{ pool: self; slot: slot; generation: 1 })
+					}
+				}
+			}
+		}
+	}
+
+	/// Frees a reserved `(open, inUse)` slot when dialing fails or a timed-out waiter drops a slot.
+	fun ReleaseReservedSlot(self) {
+		let st = self.state
+		let lock = self.lock
+		AcquireLock(lock)
+		if !(*st).closed {
+			if let .Some(w) = PopLiveWaiter(st) {
+				(*w).delivered = true
+				SendWaiterOutcome(w, .Slot)
+				ReleaseLock(lock)
+				return
+			}
+		}
+		(*st).open -= 1
+		(*st).inUse -= 1
+		ReleaseLock(lock)
+	}
+
+	/// Returns or discards a checked-out `PoolSlot` (idempotent via generation check).
+	fun ReturnSlot(self, slot: ^PoolSlot, expectedGen: I64, forceDiscard: Bool) {
+		let st = self.state
+		let cfg = (*st).config
+		let needTime = cfg.idleTimeoutMs > 0 || cfg.maxLifetimeMs > 0
+		let nowMs = if needTime && !forceDiscard {
+			self.NowMs()
+		} else {
+			0
+		}
+		let lock = self.lock
+
+		AcquireLock(lock)
+		let curGen = SlotGenLoad(slot)
+		if curGen != expectedGen || (curGen & 1) == 0 {
+			ReleaseLock(lock)
+			return
+		}
+		// Bump to even generation immediately to invalidate any copies of this PooledConn.
+		SlotGenStore(slot, curGen + 1)
+
+		let conn = (*slot).conn
+		var discard = forceDiscard || (*slot).tainted || (*slot).inTx
+
+		if (*st).closed {
+			(*st).open -= 1
+			(*st).inUse -= 1
+			ReleaseLock(lock)
+			conn.Close()
+			return
+		}
+
+		if !discard && needTime && IsExpiredMs(nowMs, (*slot).createdAtMs, cfg.maxLifetimeMs) {
+			discard = true
+			(*st).maxLifetimeClosed += 1
+		}
+
+		if discard {
+			if let .Some(w) = PopLiveWaiter(st) {
+				(*w).delivered = true
+				SendWaiterOutcome(w, .Slot)
+				ReleaseLock(lock)
+				conn.Close()
+				return
+			}
+			(*st).open -= 1
+			(*st).inUse -= 1
+			ReleaseLock(lock)
+			conn.Close()
+			return
+		}
+
+		(*slot).lastUsedAtMs = nowMs
+
+		// Hand off directly to the oldest live waiter if any.
+		if let .Some(w) = PopLiveWaiter(st) {
+			(*slot).tainted = false
+			(*slot).inTx = false
+			// Bump to odd generation for the new owner.
+			SlotGenStore(slot, curGen + 2)
+			(*w).delivered = true
+			SendWaiterOutcome(w, .Conn(slot))
+			ReleaseLock(lock)
+			return
+		}
+
+		if (*st).idle.Len() < (*st).effectiveMaxIdle {
+			(*st).inUse -= 1
+			(*st).idle.Push(slot)
+			ReleaseLock(lock)
+			return
+		}
+
+		// Idle pool is full (or maxIdle == 0): close surplus connection.
+		(*st).open -= 1
+		(*st).inUse -= 1
+		ReleaseLock(lock)
+		conn.Close()
+	}
+
+	/// Evicts all currently idle connections that have exceeded `idleTimeoutMs` or `maxLifetimeMs`.
+	///
+	/// Returns the number of idle connections evicted and closed.
+	pub fun EvictIdle(self) -> I64 {
+		let st = self.state
+		let cfg = (*st).config
+		if cfg.idleTimeoutMs <= 0 && cfg.maxLifetimeMs <= 0 {
+			return 0
+		}
+		let nowMs = self.NowMs()
+		let lock = self.lock
+		var toClose: ?List[dyn DbConn] = .None
+
+		AcquireLock(lock)
+		let n = (*st).idle.Len()
+		var keep: I64 = 0
+		var i: I64 = 0
+		for i < n {
+			let slot = (*st).idle[i]
+			if IsExpiredMs(nowMs, (*slot).createdAtMs, cfg.maxLifetimeMs) {
+				(*st).maxLifetimeClosed += 1
+				(*st).open -= 1
+				toClose = AppendToOptionalList(toClose, (*slot).conn)
+			} else if IsExpiredMs(nowMs, (*slot).lastUsedAtMs, cfg.idleTimeoutMs) {
+				(*st).idleClosed += 1
+				(*st).open -= 1
+				toClose = AppendToOptionalList(toClose, (*slot).conn)
+			} else {
+				if keep != i {
+					(*st).idle.Set(keep, slot)
+				}
+				keep += 1
+			}
+			i += 1
+		}
+		for (*st).idle.Len() > keep {
+			_ = (*st).idle.Pop()
+		}
+		ReleaseLock(lock)
+
+		match toClose {
+			.Some(conns) => {
+				let count = conns.Len()
+				CloseConnList(conns)
+				count
+			}
+			.None => 0
+		}
+	}
+
+	/// Acquires a pooled connection, passes it to `fn`, and automatically returns it on return or panic.
+	pub fun WithConn[T](self, fn: (PooledConn) -> T ! DbError) -> T ! DbError {
+		let pc = try self.Acquire()
+		defer {
+			pc.Release()
+		}
+		fn(pc)
+	}
+
+	/// Runs `fn` inside a database transaction using a pooled connection and default `DbLimits`.
+	///
+	/// Commits on `.Ok`, rolls back on `.Err` or panic (and re-panics), and cleanly returns
+	/// or discards the underlying pooled connection.
+	pub fun WithTx(self, fn: (Tx) -> Unit ! DbError) -> Unit ! DbError {
+		self.WithTxWithLimits(DbLimits.Default(), fn)
+	}
+
+	/// Runs `fn` inside a database transaction using a pooled connection and explicit `DbLimits`.
+	pub fun WithTxWithLimits(self, limits: DbLimits, fn: (Tx) -> Unit ! DbError) -> Unit ! DbError {
+		let pc = try self.Acquire()
+		if let .Err(e) = pc.Begin() {
+			pc.Discard()
+			return .Err(e)
+		}
+		let tx = Tx.New(pc, limits)
+		let runRes = recover { fn(tx) }
+		match runRes {
+			.Err(panicMsg) => {
+				if !tx.IsDone() {
+					_ = tx.Rollback()
+				}
+				tx.FinalizeClose()
+				panic panicMsg
+			}
+			.Ok(inner) => {
+				match inner {
+					.Err(e) => {
+						if !tx.IsDone() {
+							_ = tx.Rollback()
+						}
+						tx.FinalizeClose()
+						.Err(e)
+					}
+					.Ok(_) => {
+						if !tx.IsDone() {
+							if let .Err(ce) = tx.Commit() {
+								_ = tx.Rollback()
+								tx.FinalizeClose()
+								return .Err(ce)
+							}
+						}
+						tx.FinalizeClose()
+						.Ok(.())
+					}
+				}
+			}
+		}
+	}
+
+	/// Gracefully closes the pool (idempotent).
+	///
+	/// Marks the pool closed so all new `Acquire` calls return `DbErrorKind.ConnClosed`,
+	/// wakes all waiting acquirers immediately, and closes all currently idle connections.
+	/// In-use connections finish cleanly and are closed when released.
+	pub fun Close(self) {
+		let st = self.state
+		let lock = self.lock
+
+		AcquireLock(lock)
+		if (*st).closed {
+			ReleaseLock(lock)
+			return
+		}
+		(*st).closed = true
+
+		for {
+			match PopLiveWaiter(st) {
+				.Some(w) => {
+					(*w).delivered = true
+					SendWaiterOutcome(w, .Closed)
+				}
+				.None => break
+			}
+		}
+
+		let idleCount = (*st).idle.Len()
+		let toClose = List[dyn DbConn].WithCapacity(idleCount)
+		var i: I64 = 0
+		for i < idleCount {
+			toClose.Push((*(*st).idle[i]).conn)
+			i += 1
+		}
+		(*st).idle.Clear()
+		(*st).open -= idleCount
+		ReleaseLock(lock)
+
+		CloseConnList(toClose)
+	}
+}
+
+fun AppendToOptionalList(opt: ?List[dyn DbConn], conn: dyn DbConn) -> ?List[dyn DbConn] {
+	match opt {
+		.Some(list) => {
+			list.Push(conn)
+			.Some(list)
+		}
+		.None => {
+			let list = List[dyn DbConn].WithCapacity(4)
+			list.Push(conn)
+			.Some(list)
+		}
+	}
+}

@@ -23,12 +23,12 @@ struct MockState {
 /// Safe for concurrent use across goroutines via a capacity-1 `Channel[Bool]` semaphore.
 pub struct MockDriver {
 	state: ^MockState
-	lock: Channel[Bool]
+	lock: DbLock
 }
 
 struct MockConnState {
 	driver: ^MockState
-	driverLock: Channel[Bool]
+	driverLock: DbLock
 	closed: Bool
 	inTx: Bool
 }
@@ -36,7 +36,7 @@ struct MockConnState {
 /// Connection handle acquired from a `MockDriver`.
 pub struct MockConn {
 	state: ^MockConnState
-	lock: Channel[Bool]
+	lock: DbLock
 }
 
 fun PopMockOutcome(st: ^MockState) -> ?MockOutcome {

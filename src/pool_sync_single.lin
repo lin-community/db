@@ -1,0 +1,56 @@
+//! Single-threaded soft fallback synchronization primitives for `db` (`!BuildTarget.HAS_THREADS`).
+
+@file:When(!BuildTarget.HAS_THREADS)
+
+/// No-op lock on single-threaded targets (`wasm32-wasi`, `js-none`).
+struct DbLock {
+	_unused: Bool
+}
+
+fun NewLock() -> DbLock {
+	DbLock{ _unused: false }
+}
+
+fun AcquireLock(_lock: DbLock) {}
+
+fun ReleaseLock(_lock: DbLock) {}
+
+/// Non-atomic generation counter on single-threaded targets.
+struct SlotGen {
+	val: I64
+}
+
+fun NewSlotGen(v: I64) -> SlotGen {
+	SlotGen{ val: v }
+}
+
+fun SlotGenLoad(slot: ^PoolSlot) -> I64 {
+	(*slot).gen.val
+}
+
+fun SlotGenStore(slot: ^PoolSlot, v: I64) {
+	(*slot).gen.val = v
+}
+
+/// Stub waiter entry on single-threaded targets (never enqueued).
+struct PoolWaiter {
+	cancelled: Bool
+	delivered: Bool
+}
+
+fun SendWaiterOutcome(_w: ^PoolWaiter, _outcome: WaitOutcome) {}
+
+/// Immediately returns `.TimedOut` on single-threaded targets instead of deadlocking.
+fun WaitForPoolSlot(
+	_pool: ConnectionPool,
+	st: ^PoolState,
+	lock: DbLock,
+	_startMs: I64,
+	_nowMs: I64,
+	_timeoutMs: I64,
+) -> WaitResult {
+	(*st).waitCount += 1
+	(*st).waitTimeoutCount += 1
+	ReleaseLock(lock)
+	.TimedOut
+}

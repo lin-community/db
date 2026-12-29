@@ -8,7 +8,8 @@ Pure-Lin unified database abstraction layer modeled after Go's `database/sql` an
 - **Structured Errors**: `DbErrorKind` (`Connect`, `Auth`, `Query`, `Constraint`, `NotFound`, `TxClosed`, `ConnClosed`, `TypeMismatch`, `Timeout`, `LimitExceeded`, `InvalidConfig`, `Io`) and `DbError` preserving driver error codes / SQLSTATE.
 - **Driver Trait**: `DbConn` with `self` receivers (never `var self`), guarding mutable connection state behind boxed state and capacity-1 `Channel[Bool]` semaphores.
 - **Transactions & Savepoints**: `Tx` (`Query`, `Exec`, `QueryBuilt`, `ExecBuilt`, `Savepoint`, `ReleaseSavepoint`, `RollbackTo`, `Commit`, `Rollback`). Post-commit `Rollback` is a safe no-op; savepoint identifiers are strictly validated against `[A-Za-z_][A-Za-z0-9_]{0,63}`.
-- **High-Level `Database` Handle**: `FromDriver`, `Query`, `Exec`, `QueryBuilt`, `ExecBuilt`, and `WithTx` (auto-commit on `.Ok`, auto-rollback on `.Err` or panic via `recover`, lock-free callback execution).
+- **High-Level `Database` Handle**: `FromDriver`, `FromPool`, `Query`, `Exec`, `QueryBuilt`, `ExecBuilt`, `WithConn`, `WithTx` (auto-commit on `.Ok`, auto-rollback on `.Err` or panic via `recover`, lock-free callback execution), `Pool`, `PoolStats`, and `Close`.
+- **Bounded `ConnectionPool`**: Thread-safe, `--race`-clean connection pool with `PoolConfig` (`maxOpen`, `maxIdle`, `idleTimeoutMs`, `maxLifetimeMs`, `acquireTimeoutMs`, `healthCheckOnAcquire`), zero-busy-spin FIFO waiter handoff, idle & lifetime eviction, pre-checkout health checks (default `SELECT 1` ping or custom hook), RAII `PooledConn` / `WithConn` / `WithTx`, live `PoolStats`, and graceful `Close()`.
 - **Driver-Inverted Architecture (since `0.2.0`)**:
   - `db` only depends on `lin-community/sql-builder` (`sql_builder.BuiltSql` & `SqlParam` conversion with exact pre-allocation) and never pulls concrete network drivers or TLS stacks into downstream consumers.
   - Concrete drivers (`lin-community/mysql >=0.3.0`, `lin-community/postgres >=0.3.0`, or custom drivers) implement `db.DbConn` and expose `OpenDatabase(...)` / `WrapPool(...)` backed by `db.Database.FromDriver`.
@@ -82,16 +83,16 @@ let pgDb: db.Database = try postgres.OpenDatabase("postgres://user:pass@127.0.0.
 
 ## Performance Baselines
 
-Measured with `lin bench . --samples 5 --time 200ms` on `Lin 0.20.2` (`aarch64-macos`, uncontended):
+Measured with `lin bench --samples 5 .` on `Lin 0.22.0-dev` (`aarch64-macos`, uncontended):
 
 | Benchmark | Median | Mean | B/op | allocs/op |
 |---|---:|---:|---:|---:|
-| `BenchConvertParams100` | `20.4 us` | `20.1 us` | `2.7 KB` | `2` |
-| `BenchRowLookupByName1k` | `841.4 us` | `863.6 us` | `0 B` | `0` |
-| `BenchQueryBuiltMock100Rows` | `30.6 us` | `30.3 us` | `309 B` | `8` |
-| `BenchWithTxCommit` | `30.5 us` | `32.0 us` | `444 B` | `11` |
-
-*Note*: `BenchRowLookupByName1k` executes 1,000 O(1) `Map[String, I64]` lookups with zero allocations; latency reflects `Lin 0.20.2` string-keyed map hashing overhead.
+| `BenchConvertParams100` | `2.0 us` | `2.1 us` | `2.7 KB` | `2` |
+| `BenchRowLookupByName1k` | `69.8 us` | `70.1 us` | `0 B` | `0` |
+| `BenchQueryBuiltMock100Rows` | `1.5 us` | `1.5 us` | `305 B` | `8` |
+| `BenchWithTxCommit` | `2.3 us` | `2.4 us` | `445 B` | `11` |
+| `BenchPoolAcquireRelease` | `238.0 ns` | `238.5 ns` | `0 B` | `0` |
+| `BenchPoolWithConn` | `284.0 ns` | `283.6 ns` | `0 B` | `0` |
 
 ## Known Limitations
 

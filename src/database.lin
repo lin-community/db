@@ -2,12 +2,13 @@
 
 import sql_builder
 
-/// Unified database handle compatible with custom drivers, `MockDriver`, MySQL, and PostgreSQL.
+/// Unified database handle compatible with custom drivers, `ConnectionPool`, `MockDriver`, MySQL, and PostgreSQL.
 pub struct Database {
 	dialect: DbDialect
 	driverName: String
 	acquireFn: () -> dyn DbConn ! DbError
 	limits: DbLimits
+	pool: ?ConnectionPool = .None
 }
 
 def Database {
@@ -23,6 +24,22 @@ def Database {
 			driverName: driverName
 			acquireFn: acquireFn
 			limits: limits
+			pool: .None
+		}
+	}
+
+	/// Wraps a `ConnectionPool` into a `Database` handle without changing any existing `Database` APIs.
+	pub fun FromPool(dialect: DbDialect, driverName: String, pool: ConnectionPool, limits: DbLimits) -> Database {
+		let acquireFn: () -> dyn DbConn ! DbError = () => {
+			let pc = try pool.Acquire()
+			.Ok(pc)
+		}
+		Database{
+			dialect: dialect
+			driverName: driverName
+			acquireFn: acquireFn
+			limits: limits
+			pool: .Some(pool)
 		}
 	}
 
@@ -41,9 +58,47 @@ def Database {
 		self.limits
 	}
 
+	/// Returns the underlying `ConnectionPool` if this `Database` was created via `Database.FromPool`.
+	pub fun Pool(self) -> ?ConnectionPool {
+		self.pool
+	}
+
+	/// Returns a live `PoolStats` snapshot if this `Database` is backed by a `ConnectionPool`.
+	pub fun PoolStats(self) -> ?PoolStats {
+		match self.pool {
+			.Some(p) => .Some(p.Stats())
+			.None => .None
+		}
+	}
+
+	/// Gracefully closes the underlying `ConnectionPool` if backed by one (no-op for unpooled handles).
+	pub fun Close(self) {
+		if let .Some(p) = self.pool {
+			p.Close()
+		}
+	}
+
+	/// Acquires a connection (from the pool when pooled), runs `fn`, and closes/releases it automatically.
+	pub fun WithConn[T](self, fn: (dyn DbConn) -> T ! DbError) -> T ! DbError {
+		let conn = try self.acquireFn()
+		defer {
+			conn.Close()
+		}
+		fn(conn)
+	}
+
 	/// Executes a parameterized query using an acquired connection and returns all rows.
 	pub fun Query(self, sql: String, params: List[DbValue]) -> QueryResult ! DbError {
 		try CheckSqlAndParams(sql, params.Len(), self.limits)
+		if let .Some(p) = self.pool {
+			let pc = try p.Acquire()
+			defer {
+				pc.Release()
+			}
+			let res = try pc.QueryParams(sql, params)
+			try CheckRowCount(res.rows.Len(), self.limits)
+			return .Ok(res)
+		}
 		let conn = try self.acquireFn()
 		defer {
 			conn.Close()
@@ -56,6 +111,13 @@ def Database {
 	/// Executes a parameterized command using an acquired connection.
 	pub fun Exec(self, sql: String, params: List[DbValue]) -> ExecResult ! DbError {
 		try CheckSqlAndParams(sql, params.Len(), self.limits)
+		if let .Some(p) = self.pool {
+			let pc = try p.Acquire()
+			defer {
+				pc.Release()
+			}
+			return pc.ExecParams(sql, params)
+		}
 		let conn = try self.acquireFn()
 		defer {
 			conn.Close()
@@ -80,6 +142,9 @@ def Database {
 	/// Commits automatically when `fn` returns `.Ok`, rolls back when `fn` returns `.Err`,
 	/// and rolls back then re-panics when `fn` panics (via `recover`).
 	pub fun WithTx(self, fn: (Tx) -> Unit ! DbError) -> Unit ! DbError {
+		if let .Some(p) = self.pool {
+			return p.WithTxWithLimits(self.limits, fn)
+		}
 		let conn = try self.acquireFn()
 		if let .Err(e) = conn.Begin() {
 			conn.Close()

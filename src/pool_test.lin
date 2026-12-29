@@ -1,0 +1,1217 @@
+//! Comprehensive tests for `ConnectionPool`, `PoolConfig`, `PoolStats`, `PooledConn`, and `Database.FromPool`.
+
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+import std.time
+import sql_builder
+
+// ============================================================================
+// Helper: Counting / Fault-Injectable Mock Conn Factory
+// ============================================================================
+
+struct FaultyConnState {
+	id: I64
+	alive: Bool
+	closed: Bool
+	queryErr: ?DbError
+	beginErr: ?DbError
+	commitErr: ?DbError
+	onClose: () -> Unit
+}
+
+struct FaultyConn {
+	state: ^FaultyConnState
+	lock: DbLock
+}
+
+def FaultyConn: DbConn {
+	pub fun QueryParams(self, _sql: String, _params: List[DbValue]) -> QueryResult ! DbError {
+		let lock = self.lock
+		AcquireLock(lock)
+		defer {
+			ReleaseLock(lock)
+		}
+		if (*self.state).closed {
+			return .Err(DbError.ConnClosed("faulty conn closed"))
+		}
+		if let .Some(e) = (*self.state).queryErr {
+			return .Err(e)
+		}
+		if !(*self.state).alive {
+			return .Err(DbError.Io("faulty conn dead"))
+		}
+		.Ok(QueryResult.Empty())
+	}
+
+	pub fun ExecParams(self, _sql: String, _params: List[DbValue]) -> ExecResult ! DbError {
+		let lock = self.lock
+		AcquireLock(lock)
+		defer {
+			ReleaseLock(lock)
+		}
+		if (*self.state).closed {
+			return .Err(DbError.ConnClosed("faulty conn closed"))
+		}
+		if let .Some(e) = (*self.state).queryErr {
+			return .Err(e)
+		}
+		if !(*self.state).alive {
+			return .Err(DbError.Io("faulty conn dead"))
+		}
+		.Ok(ExecResult{ rowsAffected: 1; lastInsertId: (*self.state).id })
+	}
+
+	pub fun Begin(self) -> Unit ! DbError {
+		let lock = self.lock
+		AcquireLock(lock)
+		defer {
+			ReleaseLock(lock)
+		}
+		if (*self.state).closed {
+			return .Err(DbError.ConnClosed("faulty conn closed"))
+		}
+		if let .Some(e) = (*self.state).beginErr {
+			return .Err(e)
+		}
+		.Ok(.())
+	}
+
+	pub fun Commit(self) -> Unit ! DbError {
+		let lock = self.lock
+		AcquireLock(lock)
+		defer {
+			ReleaseLock(lock)
+		}
+		if (*self.state).closed {
+			return .Err(DbError.ConnClosed("faulty conn closed"))
+		}
+		if let .Some(e) = (*self.state).commitErr {
+			return .Err(e)
+		}
+		.Ok(.())
+	}
+
+	pub fun Rollback(self) -> Unit ! DbError {
+		let lock = self.lock
+		AcquireLock(lock)
+		defer {
+			ReleaseLock(lock)
+		}
+		if (*self.state).closed {
+			return .Err(DbError.ConnClosed("faulty conn closed"))
+		}
+		.Ok(.())
+	}
+
+	pub fun Close(self) {
+		let lock = self.lock
+		AcquireLock(lock)
+		if (*self.state).closed {
+			ReleaseLock(lock)
+			return
+		}
+		(*self.state).closed = true
+		let cb = (*self.state).onClose
+		ReleaseLock(lock)
+		cb()
+	}
+}
+
+struct CounterBox {
+	created: I64
+	closed: I64
+	active: I64
+	peakActive: I64
+	lock: DbLock
+}
+
+fun NewCounterBox() -> ^CounterBox {
+	box CounterBox{
+		created: 0
+		closed: 0
+		active: 0
+		peakActive: 0
+		lock: NewLock()
+	}
+}
+
+fun CounterEnter(c: ^CounterBox) {
+	let lock = (*c).lock
+	AcquireLock(lock)
+	(*c).active += 1
+	if (*c).active > (*c).peakActive {
+		(*c).peakActive = (*c).active
+	}
+	ReleaseLock(lock)
+}
+
+fun CounterLeave(c: ^CounterBox) {
+	let lock = (*c).lock
+	AcquireLock(lock)
+	(*c).active -= 1
+	ReleaseLock(lock)
+}
+
+// ============================================================================
+// Layer 3: Concurrent --race Tests (placed first)
+// ============================================================================
+
+@Test
+fun TestPoolConcurrentMaxOpenThrottlingAndTimeoutRace(t: ^testing.Test) {
+	let mock = MockDriver.New(.Postgres)
+	let counter = NewCounterBox()
+	let cfg = PoolConfig{
+		maxOpen: 3
+		maxIdle: 3
+		idleTimeoutMs: 0
+		maxLifetimeMs: 0
+		acquireTimeoutMs: 35
+		healthCheckOnAcquire: false
+	}
+	let pool = match ConnectionPool.New(=> mock.Acquire(), cfg) {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail("pool creation failed: " + e.ToString())
+			return
+		}
+	}
+
+	let workers: I64 = 8
+	let iters: I64 = 12
+	let tasks: List[Task[I64]] = []
+	var w: I64 = 0
+	for w < workers {
+		let tk = spawn {
+			var okCount: I64 = 0
+			var i: I64 = 0
+			for i < iters {
+				match pool.Acquire() {
+					.Ok(pc) => {
+						CounterEnter(counter)
+						_ = pc.QueryParams("SELECT 1", [])
+						time.SleepMillis(8)
+						CounterLeave(counter)
+						pc.Release()
+						okCount += 1
+					}
+					.Err(e) => {
+						if e.kind != DbErrorKind.Timeout {
+							panic ("unexpected error kind under throttling: " + e.ToString())
+						}
+					}
+				}
+				i += 1
+			}
+			okCount
+		}
+		tasks.Push(tk)
+		w += 1
+	}
+
+	var totalOk: I64 = 0
+	var ti: I64 = 0
+	for ti < tasks.Len() {
+		totalOk += tasks[ti].Join()
+		ti += 1
+	}
+
+	let st = pool.Stats()
+	t.Equal(totalOk > 0, true, "concurrent workers should complete acquisitions")
+	t.Equal((*counter).peakActive <= 3, true, "peak concurrent active connections must never exceed maxOpen=3")
+	t.Equal(st.waitCount > 0, true, "saturation should record waits")
+	t.Equal(st.inUse, 0, "all checked-out connections must be released")
+	t.Equal(st.open, st.idle, "open must equal idle after all workers finish")
+	t.Equal(st.open <= 3, true, "open must remain <= maxOpen")
+	t.Equal(mock.ActiveConns(), st.open, "mock driver active conn count must match pool.open")
+
+	pool.Close()
+	let after = pool.Stats()
+	t.Equal(after.open, 0, "pool open=0 after Close")
+	t.Equal(after.inUse, 0, "pool inUse=0 after Close")
+	t.Equal(after.idle, 0, "pool idle=0 after Close")
+	t.Equal(mock.ActiveConns(), 0, "zero leaked mock connections after Close")
+}
+
+@Test
+fun TestPoolConcurrentTimeoutAndHandoffRace(t: ^testing.Test) {
+	let mock = MockDriver.New(.Postgres)
+	let cfg = PoolConfig{
+		maxOpen: 2
+		maxIdle: 2
+		idleTimeoutMs: 0
+		maxLifetimeMs: 0
+		acquireTimeoutMs: 6
+		healthCheckOnAcquire: false
+	}
+	let pool = match ConnectionPool.New(=> mock.Acquire(), cfg) {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail("pool creation failed: " + e.ToString())
+			return
+		}
+	}
+
+	let workers: I64 = 8
+	let iters: I64 = 25
+	let tasks: List[Task[I64]] = []
+	var w: I64 = 0
+	for w < workers {
+		let tk = spawn {
+			var timeouts: I64 = 0
+			var i: I64 = 0
+			for i < iters {
+				match pool.Acquire() {
+					.Ok(pc) => {
+						time.SleepMillis(5)
+						pc.Release()
+					}
+					.Err(e) => {
+						if e.kind == DbErrorKind.Timeout {
+							timeouts += 1
+						} else {
+							panic ("unexpected err in timeout race: " + e.ToString())
+						}
+					}
+				}
+				i += 1
+			}
+			timeouts
+		}
+		tasks.Push(tk)
+		w += 1
+	}
+
+	var totalTimeouts: I64 = 0
+	var ti: I64 = 0
+	for ti < tasks.Len() {
+		totalTimeouts += tasks[ti].Join()
+		ti += 1
+	}
+
+	let st = pool.Stats()
+	t.Equal(totalTimeouts > 0, true, "contention at 6ms timeout with 8 workers must exercise timeout path")
+	t.Equal(st.waitTimeoutCount, totalTimeouts, "waitTimeoutCount must match observed timeout errors")
+	t.Equal(st.inUse, 0, "zero leaked inUse slots after timeout-vs-handoff storm")
+	t.Equal(st.open, st.idle, "open == idle after storm")
+	t.Equal(st.open <= 2, true, "open never exceeds maxOpen=2")
+	t.Equal(mock.ActiveConns(), st.open, "physical connections match pool.open")
+
+	pool.Close()
+	t.Equal(pool.Stats().open, 0, "open=0 after Close")
+	t.Equal(mock.ActiveConns(), 0, "zero leaked connections after Close")
+}
+
+@Test
+fun TestPoolGracefulCloseUnderConcurrentWorkersRace(t: ^testing.Test) {
+	let mock = MockDriver.New(.Postgres)
+	let cfg = PoolConfig{
+		maxOpen: 4
+		maxIdle: 4
+		idleTimeoutMs: 0
+		maxLifetimeMs: 0
+		acquireTimeoutMs: 5000
+		healthCheckOnAcquire: false
+	}
+	let pool = match ConnectionPool.New(=> mock.Acquire(), cfg) {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail("pool creation failed: " + e.ToString())
+			return
+		}
+	}
+	let db = Database.FromPool(.Postgres, "mock", pool, DbLimits.Default())
+
+	let workers: I64 = 8
+	let tasks: List[Task[I64]] = []
+	var w: I64 = 0
+	for w < workers {
+		let wid = w
+		let tk = spawn {
+			var completed: I64 = 0
+			var i: I64 = 0
+			for i < 60 {
+				if (wid + i) % 3 == 0 {
+					match db.WithTx(tx => {
+						_ = try tx.Exec("UPDATE t SET v = $1", [.Int(i)])
+						time.SleepMillis(2)
+						.Ok(.())
+					}) {
+						.Ok(_) => {
+							completed += 1
+						}
+						.Err(e) => {
+							if e.kind == DbErrorKind.ConnClosed {
+								break
+							}
+							panic ("unexpected error in WithTx during close: " + e.ToString())
+						}
+					}
+				} else {
+					match db.Query("SELECT $1", [.Int(i)]) {
+						.Ok(_) => {
+							completed += 1
+						}
+						.Err(e) => {
+							if e.kind == DbErrorKind.ConnClosed {
+								break
+							}
+							panic ("unexpected error in Query during close: " + e.ToString())
+						}
+					}
+				}
+				i += 1
+			}
+			completed
+		}
+		tasks.Push(tk)
+		w += 1
+	}
+
+	// Let workers saturate and queue, then trigger graceful Close mid-flight.
+	time.SleepMillis(25)
+	let closeStart = time.Instant.Now()
+	pool.Close()
+	// Idempotent second Close while workers drain.
+	pool.Close()
+
+	var totalCompleted: I64 = 0
+	var ti: I64 = 0
+	for ti < tasks.Len() {
+		totalCompleted += tasks[ti].Join()
+		ti += 1
+	}
+	let drainMs = closeStart.Elapsed().AsMillis()
+	t.Equal(drainMs < 3000, true, "waiting workers must wake immediately on Close rather than waiting 5000ms timeout")
+	t.Equal(totalCompleted > 0, true, "some operations should complete before Close")
+	t.Equal(pool.IsClosed(), true, "pool must report closed")
+
+	let st = pool.Stats()
+	t.Equal(st.open, 0, "all open connections drained after Close")
+	t.Equal(st.inUse, 0, "all inUse connections drained after Close")
+	t.Equal(st.idle, 0, "zero idle connections after Close")
+	t.Equal(mock.ActiveConns(), 0, "zero leaked physical connections after concurrent Close")
+
+	// New acquires after Close must fail immediately with ConnClosed.
+	match pool.Acquire() {
+		.Ok(_) => t.Fail("Acquire after Close must fail")
+		.Err(e) => t.Equal(e.kind, DbErrorKind.ConnClosed, "Acquire after Close -> ConnClosed")
+	}
+	match pool.TryAcquire() {
+		.Ok(_) => t.Fail("TryAcquire after Close must fail")
+		.Err(e) => t.Equal(e.kind, DbErrorKind.ConnClosed, "TryAcquire after Close -> ConnClosed")
+	}
+}
+
+// ============================================================================
+// Layer 1 & 2: Config, Bounds, Timeouts, Eviction, Health Checks, Transactions
+// ============================================================================
+
+@Test
+fun TestPoolConfigValidationAndClamping(t: ^testing.Test) {
+	let mock = MockDriver.New(.Postgres)
+	let badConfigs = [
+		PoolConfig{ maxOpen: 0 },
+		PoolConfig{ maxOpen: -4 },
+		PoolConfig{ maxOpen: 4; maxIdle: -1 },
+		PoolConfig{ maxOpen: 4; idleTimeoutMs: -10 },
+		PoolConfig{ maxOpen: 4; maxLifetimeMs: -10 },
+		PoolConfig{ maxOpen: 4; acquireTimeoutMs: -10 },
+	]
+	var i: I64 = 0
+	for i < badConfigs.Len() {
+		match ConnectionPool.New(=> mock.Acquire(), badConfigs[i]) {
+			.Ok(_) => t.Fail("expected InvalidConfig for case " + i.ToString())
+			.Err(e) => t.Equal(e.kind, DbErrorKind.InvalidConfig, "invalid pool config -> InvalidConfig")
+		}
+		i += 1
+	}
+
+	// Clamping: default maxIdle=8 clamped to maxOpen=2.
+	let pClamp = match ConnectionPool.New(=> mock.Acquire(), PoolConfig{ maxOpen: 2 }) {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail("clamped config should succeed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(pClamp.Config().maxOpen, 2, "maxOpen preserved")
+	t.Equal(pClamp.Config().maxIdle, 2, "maxIdle clamped to maxOpen")
+	pClamp.Close()
+
+	// maxIdle = 0: connections are closed immediately on release.
+	let pNoIdle = match ConnectionPool.New(=> mock.Acquire(), PoolConfig{
+		maxOpen: 2
+		maxIdle: 0
+		idleTimeoutMs: 0
+		maxLifetimeMs: 0
+	}) {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail("maxIdle=0 config should succeed: " + e.ToString())
+			return
+		}
+	}
+	let pc = match pNoIdle.Acquire() {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(pNoIdle.Stats().open, 1, "open=1 while checked out")
+	pc.Release()
+	t.Equal(pNoIdle.Stats().open, 0, "open=0 after release when maxIdle=0")
+	t.Equal(pNoIdle.Stats().idle, 0, "idle=0 when maxIdle=0")
+	t.Equal(mock.ActiveConns(), 0, "underlying conn closed when maxIdle=0")
+	pNoIdle.Close()
+}
+
+@Test
+fun TestPoolReuseWaiterHandoffAndAcquireTimeout(t: ^testing.Test) {
+	let mock = MockDriver.New(.Postgres)
+	let createdBox = box 0
+	let cfg = PoolConfig{
+		maxOpen: 1
+		maxIdle: 1
+		idleTimeoutMs: 0
+		maxLifetimeMs: 0
+		acquireTimeoutMs: 50
+		healthCheckOnAcquire: false
+	}
+	let pool = match ConnectionPool.New(
+		=> {
+			*createdBox += 1
+			mock.Acquire()
+		},
+		cfg,
+	) {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+
+	// Sequential reuse: 20 acquires should dial only 1 physical connection.
+	var i: I64 = 0
+	for i < 20 {
+		let c = match pool.Acquire() {
+			.Ok(pc) => pc
+			.Err(e) => {
+				t.Fail(e.ToString())
+				return
+			}
+		}
+		_ = c.QueryParams("SELECT 1", [])
+		c.Release()
+		i += 1
+	}
+	t.Equal(*createdBox, 1, "pool must reuse single idle connection across 20 sequential acquires")
+	t.Equal(pool.Stats().open, 1, "1 open connection")
+	t.Equal(pool.Stats().idle, 1, "1 idle connection")
+
+	// Hold the only slot -> TryAcquire returns None, Acquire times out cleanly.
+	let held = match pool.Acquire() {
+		.Ok(pc) => pc
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	match pool.TryAcquire() {
+		.Ok(.None) => {}
+		.Ok(.Some(extra)) => {
+			extra.Release()
+			t.Fail("TryAcquire must return None when maxOpen=1 is held")
+		}
+		.Err(e) => t.Fail("unexpected TryAcquire err: " + e.ToString())
+	}
+
+	let t0 = time.Instant.Now()
+	match pool.Acquire() {
+		.Ok(extra) => {
+			extra.Release()
+			t.Fail("Acquire must time out when maxOpen=1 is held")
+		}
+		.Err(e) => {
+			t.Equal(e.kind, DbErrorKind.Timeout, "timeout error kind")
+			t.Equal(e.code, "POOL_TIMEOUT", "timeout error code")
+		}
+	}
+	let waitedMs = t0.Elapsed().AsMillis()
+	t.Equal(waitedMs >= 30, true, "Acquire must actually wait until acquireTimeoutMs instead of failing immediately")
+	t.Equal(pool.Stats().waitCount, 1, "waitCount incremented")
+	t.Equal(pool.Stats().waitTimeoutCount, 1, "waitTimeoutCount incremented")
+
+	// Spawn a releaser after 20ms -> waiting Acquire must succeed via direct handoff!
+	let releaser = spawn {
+		time.SleepMillis(20)
+		held.Release()
+	}
+	let handed = match pool.Acquire() {
+		.Ok(pc) => pc
+		.Err(e) => {
+			t.Fail("Acquire should succeed via waiter handoff: " + e.ToString())
+			releaser.Join()
+			pool.Close()
+			return
+		}
+	}
+	releaser.Join()
+	t.Equal(*createdBox, 1, "waiter handoff must reuse existing connection without dialing")
+	t.Equal(pool.Stats().waitCount, 2, "waitCount=2 after handoff")
+	t.Equal(pool.Stats().waitTimeoutCount, 1, "waitTimeoutCount unchanged on successful handoff")
+	handed.Release()
+	pool.Close()
+	t.Equal(mock.ActiveConns(), 0, "no leaked conns")
+}
+
+@Test
+fun TestPoolIdleEvictionDeterministicAndWallClock(t: ^testing.Test) {
+	// 1. Deterministic clock boundary test (including clock step-back and I64 extreme safety).
+	let clockMs = box 1000
+	let mock = MockDriver.New(.Postgres)
+	let cfg = PoolConfig{
+		maxOpen: 4
+		maxIdle: 4
+		idleTimeoutMs: 100
+		maxLifetimeMs: 0
+		acquireTimeoutMs: 50
+		healthCheckOnAcquire: false
+	}
+	let pool = match ConnectionPool.NewInternal(=> mock.Acquire(), cfg, .None, .Some(=> *clockMs)) {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+
+	let c1 = match pool.Acquire() {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	c1.Release() // lastUsedAtMs = 1000
+
+	// Clock steps backwards (900 < 1000): must NOT evict.
+	*clockMs = 900
+	t.Equal(pool.EvictIdle(), 0, "clock step-back must not evict")
+	t.Equal(pool.Stats().idle, 1, "conn stays idle on clock step-back")
+
+	// Exact boundary - 1 (elapsed = 99 < 100): must NOT evict.
+	*clockMs = 1099
+	t.Equal(pool.EvictIdle(), 0, "elapsed=99ms < 100ms must not evict")
+	t.Equal(pool.Stats().idle, 1, "conn stays idle at boundary-1")
+
+	// Exact boundary (elapsed = 100 >= 100): Acquire must evict and replace transparently.
+	*clockMs = 1100
+	let c2 = match pool.Acquire() {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(pool.Stats().idleClosed, 1, "expired idle conn counted in idleClosed")
+	t.Equal(pool.Stats().open, 1, "fresh replacement conn open=1")
+	t.Equal(mock.ActiveConns(), 1, "expired physical conn closed, only replacement active")
+	c2.Release()
+
+	// EvictIdle sweeps multiple expired idle connections at once.
+	*clockMs = 1300
+	let evicted = pool.EvictIdle()
+	t.Equal(evicted, 1, "EvictIdle closes 1 expired conn")
+	t.Equal(pool.Stats().idleClosed, 2, "idleClosed=2")
+	t.Equal(pool.Stats().open, 0, "open=0 after EvictIdle")
+	t.Equal(mock.ActiveConns(), 0, "physical conn closed by EvictIdle")
+	pool.Close()
+
+	// Overflow-safe boundary check on IsExpiredMs / RemainingMs.
+	t.Equal(IsExpiredMs(9223372036854775807, -100, 1000), true, "extreme positive delta saturates safely")
+	t.Equal(IsExpiredMs(-100, 9223372036854775807, 1000), false, "negative delta never expires")
+	t.Equal(RemainingMs(-100, 9223372036854775807, 5000), 0, "extreme elapsed saturates remaining to 0")
+
+	// 2. Real monotonic clock short idle timeout test.
+	let realMock = MockDriver.New(.Postgres)
+	let realPool = match ConnectionPool.New(=> realMock.Acquire(), PoolConfig{
+		maxOpen: 2
+		maxIdle: 2
+		idleTimeoutMs: 25
+		maxLifetimeMs: 0
+		acquireTimeoutMs: 100
+	}) {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let rc1 = match realPool.Acquire() {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	rc1.Release()
+	time.SleepMillis(40)
+	let rc2 = match realPool.Acquire() {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(realPool.Stats().idleClosed, 1, "real clock idle timeout evicted stale conn")
+	rc2.Release()
+	realPool.Close()
+	t.Equal(realMock.ActiveConns(), 0, "real clock pool clean close")
+}
+
+@Test
+fun TestPoolMaxLifetimeRetirement(t: ^testing.Test) {
+	let clockMs = box 5000
+	let mock = MockDriver.New(.Postgres)
+	let dialed = box 0
+	let cfg = PoolConfig{
+		maxOpen: 2
+		maxIdle: 2
+		idleTimeoutMs: 0
+		maxLifetimeMs: 200
+		acquireTimeoutMs: 50
+		healthCheckOnAcquire: false
+	}
+	let pool = match ConnectionPool.NewInternal(
+		=> {
+			*dialed += 1
+			mock.Acquire()
+		},
+		cfg,
+		.None,
+		.Some(=> *clockMs),
+	) {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+
+	// Case 1: Connection exceeds maxLifetime while checked out -> retired on Release!
+	let c1 = match pool.Acquire() {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	*clockMs = 5199
+	c1.Release()
+	t.Equal(pool.Stats().idle, 1, "at lifetime-1 conn is returned to idle")
+	t.Equal(pool.Stats().maxLifetimeClosed, 0, "not retired yet")
+
+	let c2 = match pool.Acquire() {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(*dialed, 1, "reused conn within maxLifetime")
+	*clockMs = 5200
+	c2.Release()
+	t.Equal(pool.Stats().maxLifetimeClosed, 1, "retired immediately on Release at maxLifetime")
+	t.Equal(pool.Stats().open, 0, "retired conn closed")
+	t.Equal(mock.ActiveConns(), 0, "physical conn closed on lifetime retirement")
+
+	// Case 2: Connection exceeds maxLifetime while idle -> retired and replaced on Acquire!
+	let c3 = match pool.Acquire() {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(*dialed, 2, "fresh replacement dialed")
+	c3.Release()
+	*clockMs = 5500
+	let c4 = match pool.Acquire() {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(*dialed, 3, "expired idle conn replaced transparently on Acquire")
+	t.Equal(pool.Stats().maxLifetimeClosed, 2, "maxLifetimeClosed=2")
+	c4.Release()
+	pool.Close()
+	t.Equal(mock.ActiveConns(), 0, "no leaked conns")
+}
+
+@Test
+fun TestPoolHealthCheckReplacesBrokenIdleConns(t: ^testing.Test) {
+	// 1. Custom health check hook (including broken idle conns AND panicking hook!).
+	let closedCount = box 0
+	let nextId = box 0
+	let states: List[^FaultyConnState] = []
+	let factory: () -> dyn DbConn ! DbError = () => {
+		*nextId += 1
+		let id = *nextId
+		let st = box FaultyConnState{
+			id: id
+			alive: true
+			closed: false
+			queryErr: .None
+			beginErr: .None
+			commitErr: .None
+			onClose: () => {
+				*closedCount += 1
+			}
+		}
+		states.Push(st)
+		.Ok(FaultyConn{ state: st; lock: NewLock() })
+	}
+
+	let checkCalls = box 0
+	let healthCheck: (dyn DbConn) -> Bool = (conn) => {
+		*checkCalls += 1
+		if *checkCalls == 2 {
+			panic "simulated health check panic"
+		}
+		match conn.QueryParams("PING", []) {
+			.Ok(_) => true
+			.Err(_) => false
+		}
+	}
+
+	let pool = match ConnectionPool.NewWithHealthCheck(
+		factory,
+		PoolConfig{
+			maxOpen: 4
+			maxIdle: 4
+			idleTimeoutMs: 0
+			maxLifetimeMs: 0
+			acquireTimeoutMs: 50
+			healthCheckOnAcquire: true
+		},
+		healthCheck,
+	) {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+
+	// Open 3 connections concurrently and return all 3 to idle.
+	let a = match pool.Acquire() {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let b = match pool.Acquire() {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let c = match pool.Acquire() {
+		.Ok(cc) => cc
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	a.Release()
+	b.Release()
+	c.Release()
+	t.Equal(pool.Stats().idle, 3, "3 idle connections")
+
+	// Break all 3 idle connections behind the scenes.
+	(*states[0]).alive = false
+	(*states[1]).alive = false
+	(*states[2]).alive = false
+
+	// Next Acquire must transparently close all 3 broken idle conns and dial healthy #4!
+	let healthy = match pool.Acquire() {
+		.Ok(hc) => hc
+		.Err(e) => {
+			t.Fail("Acquire should transparently replace broken idle conns: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(pool.Stats().healthCheckFailed, 3, "all 3 broken idle conns failed health check")
+	t.Equal(*closedCount, 3, "all 3 broken idle conns physically closed")
+	t.Equal(*nextId, 4, "fresh 4th conn dialed transparently")
+	t.Equal(pool.Stats().open, 1, "only the 1 fresh conn is open")
+	match healthy.ExecParams("INSERT 1", []) {
+		.Ok(er) => t.Equal(er.lastInsertId, 4, "caller received healthy conn #4")
+		.Err(e) => t.Fail("healthy conn exec failed: " + e.ToString())
+	}
+	healthy.Release()
+	pool.Close()
+	t.Equal(*closedCount, 4, "all 4 created conns closed cleanly")
+
+	// 2. Default SQL ping (`SELECT 1`) when healthCheckOnAcquire=true and no custom hook.
+	let mock = MockDriver.New(.Postgres)
+	let pingPool = match ConnectionPool.New(=> mock.Acquire(), PoolConfig{
+		maxOpen: 2
+		maxIdle: 2
+		idleTimeoutMs: 0
+		maxLifetimeMs: 0
+		acquireTimeoutMs: 50
+		healthCheckOnAcquire: true
+	}) {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let p1 = match pingPool.Acquire() {
+		.Ok(pc) => pc
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	p1.Release()
+
+	// Next SELECT 1 ping fails -> idle conn closed & replaced transparently.
+	mock.PushError(DbError.Io("broken pipe"))
+	let p2 = match pingPool.Acquire() {
+		.Ok(pc) => pc
+		.Err(e) => {
+			t.Fail("default ping replacement failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(pingPool.Stats().healthCheckFailed, 1, "default SELECT 1 ping failure recorded")
+	t.Equal(mock.ActiveConns(), 1, "broken idle conn replaced with 1 active conn")
+	p2.Release()
+	pingPool.Close()
+	t.Equal(mock.ActiveConns(), 0, "pingPool clean close")
+}
+
+@Test
+fun TestPoolTaintedUncommittedTxDiscardAndIdempotency(t: ^testing.Test) {
+	let mock = MockDriver.New(.Postgres)
+	let pool = match ConnectionPool.New(=> mock.Acquire(), PoolConfig{
+		maxOpen: 2
+		maxIdle: 2
+		idleTimeoutMs: 0
+		maxLifetimeMs: 0
+	}) {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+
+	// Non-fatal Query error does NOT discard connection.
+	let c1 = match pool.Acquire() {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	mock.PushError(DbError.Constraint("unique violation"))
+	match c1.ExecParams("INSERT", []) {
+		.Ok(_) => t.Fail("expected constraint error")
+		.Err(e) => t.Equal(e.kind, DbErrorKind.Constraint, "constraint error propagated")
+	}
+	c1.Release()
+	t.Equal(pool.Stats().idle, 1, "non-fatal error keeps conn in idle pool")
+
+	// Use after Release must fail with ConnClosed; double Release must be idempotent.
+	t.Equal(c1.IsClosed(), true, "released handle reports IsClosed=true")
+	match c1.QueryParams("SELECT 1", []) {
+		.Ok(_) => t.Fail("query after Release must fail")
+		.Err(e) => t.Equal(e.kind, DbErrorKind.ConnClosed, "query after Release -> ConnClosed")
+	}
+	c1.Release()
+	c1.Discard()
+	t.Equal(pool.Stats().idle, 1, "double Release/Discard must not corrupt stats")
+
+	// Fatal Io error taints conn -> discarded on Release!
+	let c2 = match pool.Acquire() {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	mock.PushError(DbError.Io("socket reset"))
+	_ = c2.QueryParams("SELECT 1", [])
+	c2.Release()
+	t.Equal(pool.Stats().open, 0, "tainted conn discarded on Release")
+	t.Equal(mock.ActiveConns(), 0, "tainted physical conn closed")
+
+	// Uncommitted Begin() without Commit/Rollback -> discarded on Release!
+	let c3 = match pool.Acquire() {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	_ = c3.Begin()
+	c3.Release()
+	t.Equal(pool.Stats().open, 0, "uncommitted-tx conn discarded on Release")
+	t.Equal(mock.ActiveConns(), 0, "uncommitted-tx physical conn closed")
+
+	// Explicit Discard closes conn instead of returning to idle.
+	let c4 = match pool.Acquire() {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	c4.Discard()
+	t.Equal(pool.Stats().open, 0, "Discard closes conn")
+	t.Equal(mock.ActiveConns(), 0, "Discard closes physical conn")
+	pool.Close()
+}
+
+@Test
+fun TestPoolFactoryFailureAndPanicRecovery(t: ^testing.Test) {
+	let mock = MockDriver.New(.Postgres)
+	let attempt = box 0
+	let pool = match ConnectionPool.New(
+		=> {
+			*attempt += 1
+			if *attempt == 1 {
+				return .Err(DbError.Connect("dial refused"))
+			}
+			if *attempt == 2 {
+				panic "factory boom"
+			}
+			mock.Acquire()
+		},
+		PoolConfig{
+			maxOpen: 1
+			maxIdle: 1
+			idleTimeoutMs: 0
+			maxLifetimeMs: 0
+			acquireTimeoutMs: 50
+		},
+	) {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+
+	// Attempt 1: factory returns error -> slot freed!
+	match pool.Acquire() {
+		.Ok(_) => t.Fail("expected Connect error")
+		.Err(e) => t.Equal(e.kind, DbErrorKind.Connect, "factory Connect error propagated")
+	}
+	t.Equal(pool.Stats().open, 0, "slot freed after factory error")
+	t.Equal(pool.Stats().inUse, 0, "inUse=0 after factory error")
+
+	// Attempt 2: factory panics -> slot freed and panic propagated!
+	let rec = recover {
+		_ = pool.Acquire()
+	}
+	match rec {
+		.Ok(_) => t.Fail("expected factory panic")
+		.Err(msg) => t.Equal(msg.Contains("factory boom"), true, "factory panic message preserved")
+	}
+	t.Equal(pool.Stats().open, 0, "slot freed after factory panic")
+	t.Equal(pool.Stats().inUse, 0, "inUse=0 after factory panic")
+
+	// Attempt 3: succeeds cleanly because maxOpen=1 slot was NOT leaked!
+	let pc = match pool.Acquire() {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("attempt 3 should succeed after slot recovery: " + e.ToString())
+			return
+		}
+	}
+	pc.Release()
+	pool.Close()
+	t.Equal(mock.ActiveConns(), 0, "zero leaked conns")
+}
+
+@Test
+fun TestPoolWithConnWithTxAndDatabaseFromPool(t: ^testing.Test) {
+	let mock = MockDriver.New(.Postgres)
+	let dialed = box 0
+	let pool = match ConnectionPool.New(
+		=> {
+			*dialed += 1
+			mock.Acquire()
+		},
+		PoolConfig{
+			maxOpen: 4
+			maxIdle: 4
+			idleTimeoutMs: 0
+			maxLifetimeMs: 0
+		},
+	) {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+
+	// 1. pool.WithConn normal & panic release.
+	match pool.WithConn(pc => {
+		let er = try pc.ExecParams("INSERT INTO items VALUES (1)", [])
+		.Ok(er.rowsAffected)
+	}) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("WithConn failed: " + e.ToString())
+	}
+	t.Equal(pool.Stats().inUse, 0, "WithConn releases conn")
+	t.Equal(pool.Stats().idle, 1, "conn returned to idle")
+
+	let shouldPanic = true
+	let pRes = recover {
+		_ = pool.WithConn { _pc =>
+			if shouldPanic {
+				panic "withconn boom"
+			}
+			.Ok(1)
+		}
+	}
+	match pRes {
+		.Ok(_) => t.Fail("expected WithConn panic")
+		.Err(msg) => t.Equal(msg.Contains("withconn boom"), true, "WithConn panic preserved")
+	}
+	t.Equal(pool.Stats().inUse, 0, "WithConn panic still releases conn")
+	t.Equal(pool.Stats().idle, 1, "clean conn returned to idle after panic")
+
+	// 2. pool.WithTx commit, error rollback, panic rollback.
+	match pool.WithTx(tx => {
+		_ = try tx.Exec("UPDATE a SET x = 1", [])
+		.Ok(.())
+	}) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("pool.WithTx commit failed: " + e.ToString())
+	}
+	let sqls1 = mock.RecordedSqls()
+	t.Equal(sqls1[sqls1.Len() - 1], "COMMIT", "pool.WithTx committed")
+
+	match pool.WithTx(tx => {
+		_ = try tx.Exec("UPDATE a SET x = 2", [])
+		.Err(DbError.Constraint("dup"))
+	}) {
+		.Ok(_) => t.Fail("expected error")
+		.Err(e) => t.Equal(e.kind, DbErrorKind.Constraint, "WithTx error propagated")
+	}
+	let sqls2 = mock.RecordedSqls()
+	t.Equal(sqls2[sqls2.Len() - 1], "ROLLBACK", "pool.WithTx rolled back on error")
+	t.Equal(pool.Stats().inUse, 0, "WithTx error released conn")
+	t.Equal(pool.Stats().idle, 1, "clean rollback returned conn to idle")
+
+	// Commit failure taints and discards conn.
+	mock.PushCommitError(DbError.Io("lost connection on commit"))
+	match pool.WithTx(tx => {
+		_ = try tx.Exec("UPDATE a SET x = 3", [])
+		.Ok(.())
+	}) {
+		.Ok(_) => t.Fail("expected commit error")
+		.Err(e) => t.Equal(e.kind, DbErrorKind.Io, "commit error propagated")
+	}
+	t.Equal(pool.Stats().open, 0, "failed commit discarded tainted conn")
+
+	// 3. Database.FromPool seamless integration: Query, Exec, QueryBuilt, ExecBuilt, WithTx, Limits.
+	let limits = DbLimits{ maxRows: 5; maxParams: 4; maxSqlBytes: 256 }
+	let db = Database.FromPool(.Postgres, "mock-pooled", pool, limits)
+	t.Equal(db.DriverName(), "mock-pooled", "FromPool driverName")
+	match db.Pool() {
+		.Some(_) => {}
+		.None => t.Fail("db.Pool() must be Some for FromPool")
+	}
+
+	let cols = [ColumnMeta.New("id", "bigint"), ColumnMeta.New("name", "text")]
+	mock.PushResult(QueryResult{
+		columns: cols
+		rows: [Row.New(cols, [.Int(7), .Text("rails")])]
+		rowsAffected: 1
+	})
+	let built = match sql_builder.SelectBuilder
+		.New()
+		.From("apps")
+		.Columns(["id", "name"])
+		.Where(sql_builder.Cond.EqInt("id", 7))
+		.Build(.Postgres) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	match db.QueryBuilt(built) {
+		.Ok(qr) => {
+			t.Equal(qr.rows.Len(), 1, "FromPool QueryBuilt returned 1 row")
+			match qr.rows[0].GetStr("name") {
+				.Ok(s) => t.Equal(s, "rails", "row value matches")
+				.Err(e) => t.Fail(e.ToString())
+			}
+		}
+		.Err(e) => t.Fail("FromPool QueryBuilt failed: " + e.ToString())
+	}
+
+	mock.PushExecResult(ExecResult{ rowsAffected: 1; lastInsertId: 99 })
+	match db.Exec("INSERT INTO apps(name) VALUES ($1)", [.Text("lin-rails")]) {
+		.Ok(er) => t.Equal(er.lastInsertId, 99, "FromPool Exec works")
+		.Err(e) => t.Fail("FromPool Exec failed: " + e.ToString())
+	}
+
+	// Reentrant db.Query inside db.WithTx on pooled Database (maxOpen=4 -> uses 2 conns cleanly).
+	match db.WithTx(tx => {
+		_ = try db.Query("SELECT 42", [])
+		_ = try tx.Exec("UPDATE apps SET name = $1", [.Text("v2")])
+		try tx.Savepoint("sp_pool")
+		try tx.ReleaseSavepoint("sp_pool")
+		.Ok(.())
+	}) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("FromPool WithTx failed: " + e.ToString())
+	}
+
+	// DbLimits enforced on FromPool too.
+	match db.Exec("SELECT 1", [.Int(1), .Int(2), .Int(3), .Int(4), .Int(5)]) {
+		.Ok(_) => t.Fail("expected LimitExceeded for maxParams+1")
+		.Err(e) => t.Equal(e.kind, DbErrorKind.LimitExceeded, "FromPool enforces maxParams")
+	}
+
+	// Database.WithConn works cleanly.
+	match db.WithConn(conn => {
+		_ = try conn.QueryParams("SELECT 1", [])
+		.Ok(123)
+	}) {
+		.Ok(v) => t.Equal(v, 123, "db.WithConn returns value")
+		.Err(e) => t.Fail(e.ToString())
+	}
+
+	match db.PoolStats() {
+		.Some(ps) => {
+			t.Equal(ps.inUse, 0, "db.PoolStats().inUse == 0")
+			t.Equal(ps.open >= 1 && ps.open <= 2, true, "pooled connections reused")
+		}
+		.None => t.Fail("expected PoolStats for FromPool")
+	}
+
+	// Database.Close() closes the underlying pool cleanly.
+	db.Close()
+	t.Equal(pool.IsClosed(), true, "db.Close closes underlying pool")
+	t.Equal(pool.Stats().open, 0, "zero open conns after db.Close")
+	t.Equal(mock.ActiveConns(), 0, "zero leaked mock conns")
+}

@@ -123,3 +123,63 @@ fun BenchWithTxCommit(b: ^testing.Bench) {
 		}
 	}
 }
+
+@Bench
+fun BenchPoolAcquireRelease(b: ^testing.Bench) {
+	let mock = MockDriver.New(.Postgres)
+	let pool = match ConnectionPool.New(=> mock.Acquire(), PoolConfig{
+		maxOpen: 8
+		maxIdle: 8
+		idleTimeoutMs: 0
+		maxLifetimeMs: 0
+		acquireTimeoutMs: 1000
+		healthCheckOnAcquire: false
+	}) {
+		.Ok(p) => p
+		.Err(e) => panic e.ToString()
+	}
+	// Warm 1 idle connection before measuring steady-state checkout/return.
+	if let .Ok(warm) = pool.Acquire() {
+		warm.Release()
+	}
+	b.Iter { =>
+		match pool.Acquire() {
+			.Ok(pc) => {
+				pc.Release()
+				b.Keep(1)
+			}
+			.Err(_) => b.Keep(0)
+		}
+	}
+	pool.Close()
+}
+
+@Bench
+fun BenchPoolWithConn(b: ^testing.Bench) {
+	let mock = MockDriver.New(.Postgres)
+	let pool = match ConnectionPool.New(=> mock.Acquire(), PoolConfig{
+		maxOpen: 8
+		maxIdle: 8
+		idleTimeoutMs: 0
+		maxLifetimeMs: 0
+		acquireTimeoutMs: 1000
+		healthCheckOnAcquire: false
+	}) {
+		.Ok(p) => p
+		.Err(e) => panic e.ToString()
+	}
+	// Warm 1 idle connection before measuring steady-state WithConn.
+	if let .Ok(warm) = pool.Acquire() {
+		warm.Release()
+	}
+	b.Iter { =>
+		let res = pool.WithConn { pc =>
+			.Ok(if pc.IsClosed() { 0 } else { 1 })
+		}
+		match res {
+			.Ok(v) => b.Keep(v)
+			.Err(_) => b.Keep(-1)
+		}
+	}
+	pool.Close()
+}

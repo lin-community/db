@@ -150,20 +150,3 @@ pub fun ValidateSavepointName(name: String) -> Unit ! DbError {
 	}
 	.Ok(.())
 }
-
-/// Creates a pre-seeded capacity-1 `Channel[Bool]` binary semaphore (C4).
-fun NewLock() -> Channel[Bool] {
-	let ch = Channel[Bool].New(1)
-	_ = ch.TrySend(true)
-	ch
-}
-
-/// Acquires the binary semaphore.
-fun AcquireLock(ch: Channel[Bool]) {
-	_ = <-ch
-}
-
-/// Releases the binary semaphore.
-fun ReleaseLock(ch: Channel[Bool]) {
-	_ = ch.TrySend(true)
-}

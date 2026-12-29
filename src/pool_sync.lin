@@ -1,0 +1,147 @@
+//! Threaded synchronization primitives for `db` (`BuildTarget.HAS_THREADS`).
+
+@file:When(BuildTarget.HAS_THREADS)
+
+import core.atomic
+
+/// Internal binary semaphore lock backed by a capacity-1 `Channel[Bool]`.
+struct DbLock {
+	ch: Channel[Bool]
+}
+
+/// Creates a pre-seeded capacity-1 `Channel[Bool]` binary semaphore.
+fun NewLock() -> DbLock {
+	let ch = Channel[Bool].New(1)
+	_ = ch.TrySend(true)
+	DbLock{ ch: ch }
+}
+
+/// Acquires the binary semaphore.
+fun AcquireLock(lock: DbLock) {
+	_ = <-lock.ch
+}
+
+/// Releases the binary semaphore.
+fun ReleaseLock(lock: DbLock) {
+	_ = lock.ch.TrySend(true)
+}
+
+/// Atomic generation counter embedded in `PoolSlot`.
+struct SlotGen {
+	val: atomic.I64
+}
+
+fun NewSlotGen(v: I64) -> SlotGen {
+	SlotGen{ val: atomic.I64.New(v) }
+}
+
+fun SlotGenLoad(slot: ^PoolSlot) -> I64 {
+	(*slot).gen.val.Load()
+}
+
+fun SlotGenStore(slot: ^PoolSlot, v: I64) {
+	(*slot).gen.val.Store(v)
+}
+
+/// Waiter entry queued when `ConnectionPool` has reached `maxOpen`.
+struct PoolWaiter {
+	ch: Channel[WaitOutcome]
+	cancelled: Bool
+	delivered: Bool
+}
+
+fun NewPoolWaiter() -> ^PoolWaiter {
+	box PoolWaiter{ ch: Channel[WaitOutcome].New(1); cancelled: false; delivered: false }
+}
+
+fun SendWaiterOutcome(w: ^PoolWaiter, outcome: WaitOutcome) {
+	_ = (*w).ch.TrySend(outcome)
+}
+
+/// Suspends the current coroutine on a waiter channel up to `timeoutMs` (0 = wait indefinitely).
+fun WaitForPoolSlot(
+	pool: ConnectionPool,
+	st: ^PoolState,
+	lock: DbLock,
+	startMs: I64,
+	nowMs: I64,
+	timeoutMs: I64,
+) -> WaitResult {
+	var remMs: I64 = 0
+	if timeoutMs > 0 {
+		remMs = RemainingMs(startMs, nowMs, timeoutMs)
+		if remMs <= 0 {
+			(*st).waitCount += 1
+			(*st).waitTimeoutCount += 1
+			ReleaseLock(lock)
+			return .TimedOut
+		}
+	}
+	(*st).waitCount += 1
+	let w = NewPoolWaiter()
+	let wch = (*w).ch
+	(*st).waiters.Push(w)
+	ReleaseLock(lock)
+
+	let rec: TryRecv[WaitOutcome] = if timeoutMs > 0 {
+		wch.RecvTimeoutMs(remMs)
+	} else {
+		match <-wch {
+			.Some(v) => .Ok(v)
+			.None => .Closed
+		}
+	}
+
+	match rec {
+		.Ok(outcome) => {
+			match outcome {
+				.Conn(slot) => .GotConn(slot)
+				.Slot => .GotSlot
+				.Closed => .PoolClosed
+			}
+		}
+		.Empty => HandleWaiterTimeout(pool, st, lock, w, wch)
+		.Closed => HandleWaiterTimeout(pool, st, lock, w, wch)
+	}
+}
+
+fun HandleWaiterTimeout(
+	pool: ConnectionPool,
+	st: ^PoolState,
+	lock: DbLock,
+	w: ^PoolWaiter,
+	wch: Channel[WaitOutcome],
+) -> WaitResult {
+	AcquireLock(lock)
+	if (*w).delivered {
+		ReleaseLock(lock)
+		match <-wch {
+			.Some(outcome) => {
+				match outcome {
+					.Conn(slot) => {
+						let gen = SlotGenLoad(slot)
+						pool.ReturnSlot(slot, gen, false)
+					}
+					.Slot => {
+						pool.ReleaseReservedSlot()
+					}
+					.Closed => {
+						return .PoolClosed
+					}
+				}
+			}
+			.None => {
+				return .PoolClosed
+			}
+		}
+		AcquireLock(lock)
+		(*st).waitTimeoutCount += 1
+		ReleaseLock(lock)
+		return .TimedOut
+	}
+	(*w).cancelled = true
+	(*st).waitTimeoutCount += 1
+	PruneCancelledWaiters(st)
+	ReleaseLock(lock)
+	.TimedOut
+}
