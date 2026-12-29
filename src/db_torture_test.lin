@@ -1,0 +1,466 @@
+//! Torture & `--race` test suite for `lin-community/db`: pool limits/timeouts/closed fail-closed,
+//! double-release/commit/rollback safety, prepared statements, NULL/type-mismatch matrix,
+//! and 8-coroutine concurrent pool checkout/query/tx/return stress.
+
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+import std.time
+
+@When(BuildTarget.HAS_THREADS)
+@Test
+fun TestTorture8CoroutinePoolCheckoutQueryTxReturnRace(t: ^testing.Test) {
+	let mock = MockDriver.New(.Postgres)
+	let cfg = PoolConfig{
+		maxOpen: 4
+		maxIdle: 4
+		idleTimeoutMs: 0
+		maxLifetimeMs: 0
+		acquireTimeoutMs: 2000
+		healthCheckOnAcquire: false
+	}
+	let pool = match ConnectionPool.New(=> mock.Acquire(), cfg) {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail("ConnectionPool.New failed: " + e.ToString())
+			return
+		}
+	}
+	let db = Database.FromPool(.Postgres, "mock-stress", pool, DbLimits.Default())
+	let stmt = match db.Prepare("SELECT id FROM items WHERE id = $1") {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("Prepare failed: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		stmt.Close()
+		db.Close()
+	}
+
+	let workers: I64 = 8
+	let iters: I64 = 40
+	let tasks: List[Task[I64]] = []
+	var w: I64 = 0
+	for w < workers {
+		let wid = w
+		let tk = spawn {
+			var completed: I64 = 0
+			var i: I64 = 0
+			for i < iters {
+				let op = (wid + i) % 4
+				if op == 0 {
+					// Direct checkout -> query -> double-release idempotency
+					let pc = match pool.Acquire() {
+						.Ok(c) => c
+						.Err(e) => panic ("acquire failed: " + e.ToString())
+					}
+					_ = match pc.QueryParams("SELECT $1", [.Int(i)]) {
+						.Ok(_) => 0
+						.Err(e) => panic ("query failed: " + e.ToString())
+					}
+					pc.Release()
+					pc.Release()
+					completed += 1
+				} else if op == 1 {
+					// Prepared statement query through pooled Database
+					_ = match stmt.Query([.Int(wid * 1000 + i)]) {
+						.Ok(_) => 0
+						.Err(e) => panic ("stmt query failed: " + e.ToString())
+					}
+					completed += 1
+				} else if op == 2 {
+					// Transaction commit with savepoint + prepared tx stmt
+					_ = match db.WithTx(tx => {
+						let txStmt = try tx.Prepare("UPDATE items SET v = $1")
+						defer {
+							txStmt.Close()
+						}
+						_ = try txStmt.Exec([.Int(i)])
+						try tx.Savepoint("sp_ok")
+						try tx.ReleaseSavepoint("sp_ok")
+						.Ok(.())
+					}) {
+						.Ok(_) => 0
+						.Err(e) => panic ("tx commit failed: " + e.ToString())
+					}
+					completed += 1
+				} else {
+					// Transaction error path -> automatic rollback + clean return to pool
+					match db.WithTx(tx => {
+						_ = try tx.Exec("INSERT INTO items VALUES ($1)", [.Int(i)])
+						.Err(DbError.Constraint("simulated conflict"))
+					}) {
+						.Ok(_) => panic "expected constraint error"
+						.Err(e) => {
+							if e.kind != DbErrorKind.Constraint {
+								panic ("unexpected tx error kind: " + e.ToString())
+							}
+						}
+					}
+					completed += 1
+				}
+				i += 1
+			}
+			completed
+		}
+		tasks.Push(tk)
+		w += 1
+	}
+
+	var totalCompleted: I64 = 0
+	var ti: I64 = 0
+	for ti < tasks.Len() {
+		totalCompleted += tasks[ti].Join()
+		ti += 1
+	}
+	t.Equal(totalCompleted, workers * iters, "all 8 workers completed all iterations")
+
+	let st = pool.Stats()
+	t.Equal(st.inUse, 0, "zero checked-out connections remaining")
+	t.Equal(st.open, st.idle, "all open connections cleanly returned to idle")
+	t.Equal(st.open <= 4, true, "open connections never exceeded maxOpen=4")
+	t.Equal(mock.ActiveConns(), st.open, "physical connections match pool.open")
+
+	stmt.Close()
+	stmt.Close()
+	db.Close()
+	t.Equal(pool.Stats().open, 0, "open=0 after Close")
+	t.Equal(mock.ActiveConns(), 0, "zero leaked physical connections after Close")
+}
+
+@Test
+fun TestTortureDoubleCommitDoubleRollbackAndTxStateMachine(t: ^testing.Test) {
+	// 1. Double Commit -> 2nd returns TxClosed; subsequent Rollback is safe no-op.
+	let m1 = MockDriver.New(.Postgres)
+	let c1 = m1.Open()
+	_ = c1.Begin()
+	let tx1 = Tx.New(c1, DbLimits.Default())
+	t.Assert(!tx1.IsClosed())
+	match tx1.Commit() {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("first commit failed: " + e.ToString())
+	}
+	t.Assert(tx1.IsClosed())
+	match tx1.Commit() {
+		.Ok(_) => t.Fail("double commit must fail with TxClosed")
+		.Err(e) => t.Equal(e.kind, DbErrorKind.TxClosed)
+	}
+	match tx1.Rollback() {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("rollback after commit must be safe no-op: " + e.ToString())
+	}
+	match tx1.Rollback() {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("second rollback after commit must be safe no-op: " + e.ToString())
+	}
+	let s1 = m1.RecordedSqls()
+	t.Equal(s1.Len(), 2, "only BEGIN + COMMIT emitted")
+	c1.Close()
+
+	// 2. Double Rollback -> 2nd is safe no-op (only 1 ROLLBACK emitted); Commit after Rollback -> TxClosed!
+	let m2 = MockDriver.New(.Postgres)
+	let c2 = m2.Open()
+	_ = c2.Begin()
+	let tx2 = Tx.New(c2, DbLimits.Default())
+	match tx2.Rollback() {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("first rollback failed: " + e.ToString())
+	}
+	t.Assert(tx2.IsClosed())
+	match tx2.Rollback() {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("double rollback must be safe no-op: " + e.ToString())
+	}
+	match tx2.Commit() {
+		.Ok(_) => t.Fail("commit after rollback must fail with TxClosed")
+		.Err(e) => t.Equal(e.kind, DbErrorKind.TxClosed)
+	}
+	match tx2.Query("SELECT 1", []) {
+		.Ok(_) => t.Fail("query after rollback must fail with TxClosed")
+		.Err(e) => t.Equal(e.kind, DbErrorKind.TxClosed)
+	}
+	match tx2.Exec("DELETE FROM t", []) {
+		.Ok(_) => t.Fail("exec after rollback must fail with TxClosed")
+		.Err(e) => t.Equal(e.kind, DbErrorKind.TxClosed)
+	}
+	match tx2.Savepoint("sp1") {
+		.Ok(_) => t.Fail("savepoint after rollback must fail with TxClosed")
+		.Err(e) => t.Equal(e.kind, DbErrorKind.TxClosed)
+	}
+	match tx2.Prepare("SELECT 1") {
+		.Ok(_) => t.Fail("prepare after rollback must fail with TxClosed")
+		.Err(e) => t.Equal(e.kind, DbErrorKind.TxClosed)
+	}
+	let s2 = m2.RecordedSqls()
+	t.Equal(s2.Len(), 2, "only BEGIN + single ROLLBACK emitted")
+	t.Equal(s2[1], "ROLLBACK")
+	c2.Close()
+
+	// 3. Manual Rollback inside WithTx returning Err must NOT double-emit ROLLBACK.
+	let m3 = MockDriver.New(.Postgres)
+	let db3 = m3.Database()
+	match db3.WithTx(tx => {
+		try tx.Rollback()
+		.Err(DbError.Query("aborted manually"))
+	}) {
+		.Ok(_) => t.Fail("expected error")
+		.Err(e) => t.Equal(e.kind, DbErrorKind.Query)
+	}
+	let s3 = m3.RecordedSqls()
+	t.Equal(s3.Len(), 2, "BEGIN + single ROLLBACK only")
+	t.Equal(m3.ActiveConns(), 0, "connection cleanly closed")
+}
+
+@Test
+fun TestTortureClosedPoolAndPreparedStmtFailClosed(t: ^testing.Test) {
+	let mock = MockDriver.New(.Postgres)
+	let pool = match ConnectionPool.New(=> mock.Acquire(), PoolConfig{
+		maxOpen: 2
+		maxIdle: 1
+		idleTimeoutMs: 0
+		maxLifetimeMs: 0
+		acquireTimeoutMs: 30
+	}) {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let db = Database.FromPool(.Postgres, "mock", pool, DbLimits{ maxRows: 10; maxParams: 4; maxSqlBytes: 64 })
+
+	// Enforce maxIdle=1 when 2 connections are released simultaneously.
+	let a = match pool.Acquire() {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let b = match pool.Acquire() {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(pool.Stats().open, 2)
+	a.Release()
+	b.Release()
+	t.Equal(pool.Stats().open, 1, "surplus connection closed to respect maxIdle=1")
+	t.Equal(pool.Stats().idle, 1)
+	t.Equal(mock.ActiveConns(), 1)
+
+	// Prepared statement validation & lifecycle.
+	match db.Prepare("") {
+		.Ok(_) => t.Fail("empty SQL prepare must fail")
+		.Err(e) => t.Equal(e.kind, DbErrorKind.InvalidConfig)
+	}
+	match db.Prepare("SELECT 12345678901234567890123456789012345678901234567890123456789012345") {
+		.Ok(_) => t.Fail("oversized SQL prepare must fail")
+		.Err(e) => t.Equal(e.kind, DbErrorKind.LimitExceeded)
+	}
+	let stmt = match db.Prepare("SELECT $1") {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(stmt.Sql(), "SELECT $1")
+	t.Assert(!stmt.IsClosed())
+	match stmt.Query([.Int(42)]) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("stmt.Query failed: " + e.ToString())
+	}
+	match stmt.Exec([.Int(42)]) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("stmt.Exec failed: " + e.ToString())
+	}
+	stmt.Close()
+	stmt.Close()
+	t.Assert(stmt.IsClosed())
+	match stmt.Query([.Int(1)]) {
+		.Ok(_) => t.Fail("closed stmt Query must fail")
+		.Err(e) => t.Equal(e.kind, DbErrorKind.ConnClosed)
+	}
+	match stmt.Exec([.Int(1)]) {
+		.Ok(_) => t.Fail("closed stmt Exec must fail")
+		.Err(e) => t.Equal(e.kind, DbErrorKind.ConnClosed)
+	}
+
+	// Keep an active prepared statement across pool.Close() -> must fail closed!
+	let stmt2 = match db.Prepare("SELECT 2") {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	db.Close()
+	t.Assert(pool.IsClosed())
+
+	// Every entry point on closed pool / database MUST fail closed with ConnClosed.
+	match pool.Acquire() {
+		.Ok(_) => t.Fail("Acquire on closed pool must fail")
+		.Err(e) => t.Equal(e.kind, DbErrorKind.ConnClosed)
+	}
+	match pool.TryAcquire() {
+		.Ok(_) => t.Fail("TryAcquire on closed pool must fail")
+		.Err(e) => t.Equal(e.kind, DbErrorKind.ConnClosed)
+	}
+	match pool.WithConn(_c => .Ok(1)) {
+		.Ok(_) => t.Fail("WithConn on closed pool must fail")
+		.Err(e) => t.Equal(e.kind, DbErrorKind.ConnClosed)
+	}
+	match pool.WithTx(_tx => .Ok(.())) {
+		.Ok(_) => t.Fail("WithTx on closed pool must fail")
+		.Err(e) => t.Equal(e.kind, DbErrorKind.ConnClosed)
+	}
+	match db.Query("SELECT 1", []) {
+		.Ok(_) => t.Fail("db.Query on closed pool must fail")
+		.Err(e) => t.Equal(e.kind, DbErrorKind.ConnClosed)
+	}
+	match db.Exec("UPDATE t SET x = 1", []) {
+		.Ok(_) => t.Fail("db.Exec on closed pool must fail")
+		.Err(e) => t.Equal(e.kind, DbErrorKind.ConnClosed)
+	}
+	match db.WithTx(_tx => .Ok(.())) {
+		.Ok(_) => t.Fail("db.WithTx on closed pool must fail")
+		.Err(e) => t.Equal(e.kind, DbErrorKind.ConnClosed)
+	}
+	match db.Prepare("SELECT 1") {
+		.Ok(_) => t.Fail("db.Prepare on closed pool must fail")
+		.Err(e) => t.Equal(e.kind, DbErrorKind.ConnClosed)
+	}
+	match stmt2.Query([]) {
+		.Ok(_) => t.Fail("stmt2.Query on closed pool must fail")
+		.Err(e) => t.Equal(e.kind, DbErrorKind.ConnClosed)
+	}
+	stmt2.Close()
+	t.Equal(mock.ActiveConns(), 0)
+}
+
+@Test
+fun TestTortureNullAndTypeMismatchRowScanningMatrix(t: ^testing.Test) {
+	let cols = [
+		ColumnMeta.New("c_null", "text"),
+		ColumnMeta.New("c_int", "bigint"),
+		ColumnMeta.New("c_str", "text"),
+		ColumnMeta.New("c_bool", "bool"),
+		ColumnMeta.New("c_float", "double"),
+		ColumnMeta.New("c_bytes", "blob"),
+	]
+	let raw: List[U8] = [0xDEu8, 0xADu8]
+	let row = Row.New(cols, [
+		DbValue.Null, DbValue.Int(123), DbValue.Text("hello"), DbValue.Bool(false),
+		DbValue.Float(2.5), DbValue.Bytes(raw),
+	])
+
+	// Strict getters MUST reject Null with TypeMismatch across all 5 types.
+	match row.GetInt("c_null") {
+		.Ok(_) => t.Fail("GetInt on null must fail")
+		.Err(e) => t.Equal(e.kind, DbErrorKind.TypeMismatch)
+	}
+	match row.GetStr("c_null") {
+		.Ok(_) => t.Fail("GetStr on null must fail")
+		.Err(e) => t.Equal(e.kind, DbErrorKind.TypeMismatch)
+	}
+	match row.GetBool("c_null") {
+		.Ok(_) => t.Fail("GetBool on null must fail")
+		.Err(e) => t.Equal(e.kind, DbErrorKind.TypeMismatch)
+	}
+	match row.GetFloat("c_null") {
+		.Ok(_) => t.Fail("GetFloat on null must fail")
+		.Err(e) => t.Equal(e.kind, DbErrorKind.TypeMismatch)
+	}
+	match row.GetBytes("c_null") {
+		.Ok(_) => t.Fail("GetBytes on null must fail")
+		.Err(e) => t.Equal(e.kind, DbErrorKind.TypeMismatch)
+	}
+
+	// Cross-type mismatches MUST fail closed with TypeMismatch.
+	match row.GetInt("c_str") {
+		.Ok(_) => t.Fail("expected TypeMismatch")
+		.Err(e) => t.Equal(e.kind, DbErrorKind.TypeMismatch)
+	}
+	match row.GetStr("c_int") {
+		.Ok(_) => t.Fail("expected TypeMismatch")
+		.Err(e) => t.Equal(e.kind, DbErrorKind.TypeMismatch)
+	}
+	match row.GetBool("c_int") {
+		.Ok(_) => t.Fail("expected TypeMismatch")
+		.Err(e) => t.Equal(e.kind, DbErrorKind.TypeMismatch)
+	}
+	match row.GetFloat("c_bool") {
+		.Ok(_) => t.Fail("expected TypeMismatch")
+		.Err(e) => t.Equal(e.kind, DbErrorKind.TypeMismatch)
+	}
+	match row.GetBytes("c_float") {
+		.Ok(_) => t.Fail("expected TypeMismatch")
+		.Err(e) => t.Equal(e.kind, DbErrorKind.TypeMismatch)
+	}
+
+	// Nullable Get*Opt getters return .Ok(.None) on NULL, .Ok(.Some(v)) on match,
+	// .Err(.TypeMismatch) on wrong non-null type, and .Err(.NotFound) on missing column.
+	match row.GetIntOpt("c_null") {
+		.Ok(.None) => {}
+		_ => t.Fail("expected Ok(None) for GetIntOpt on null")
+	}
+	match row.GetStrOpt("c_null") {
+		.Ok(.None) => {}
+		_ => t.Fail("expected Ok(None) for GetStrOpt on null")
+	}
+	match row.GetBoolOpt("c_null") {
+		.Ok(.None) => {}
+		_ => t.Fail("expected Ok(None) for GetBoolOpt on null")
+	}
+	match row.GetFloatOpt("c_null") {
+		.Ok(.None) => {}
+		_ => t.Fail("expected Ok(None) for GetFloatOpt on null")
+	}
+	match row.GetBytesOpt("c_null") {
+		.Ok(.None) => {}
+		_ => t.Fail("expected Ok(None) for GetBytesOpt on null")
+	}
+
+	match row.GetIntOpt("c_int") {
+		.Ok(.Some(v)) => t.Equal(v, 123)
+		_ => t.Fail("expected Ok(Some(123))")
+	}
+	match row.GetStrOpt("c_str") {
+		.Ok(.Some(v)) => t.Equal(v, "hello")
+		_ => t.Fail("expected Ok(Some(hello))")
+	}
+	match row.GetBoolOpt("c_bool") {
+		.Ok(.Some(v)) => t.Equal(v, false)
+		_ => t.Fail("expected Ok(Some(false))")
+	}
+	match row.GetFloatOpt("c_float") {
+		.Ok(.Some(v)) => t.Equal(v, 2.5)
+		_ => t.Fail("expected Ok(Some(2.5))")
+	}
+	match row.GetBytesOpt("c_bytes") {
+		.Ok(.Some(v)) => t.Equal(v.Len(), 2)
+		_ => t.Fail("expected Ok(Some(bytes))")
+	}
+
+	match row.GetIntOpt("c_str") {
+		.Ok(_) => t.Fail("GetIntOpt on text must return TypeMismatch")
+		.Err(e) => t.Equal(e.kind, DbErrorKind.TypeMismatch)
+	}
+	match row.GetStrOpt("no_such_col") {
+		.Ok(_) => t.Fail("GetStrOpt on missing col must return NotFound")
+		.Err(e) => t.Equal(e.kind, DbErrorKind.NotFound)
+	}
+
+	// Short/truncated row values list (fewer values than columns) must return NotFound, never panic!
+	let shortRow = Row.New(cols, [DbValue.Int(1)])
+	match shortRow.GetStr("c_str") {
+		.Ok(_) => t.Fail("truncated row column must return NotFound")
+		.Err(e) => t.Equal(e.kind, DbErrorKind.NotFound)
+	}
+	t.Assert(shortRow.IsNull("c_str"))
+}

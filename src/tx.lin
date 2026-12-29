@@ -104,6 +104,11 @@ def Tx {
 		(*self.state).conn.ExecParams(sql, params)
 	}
 
+	/// Prepares a reusable parameterized statement scoped to this transaction.
+	pub fun Prepare(self, sql: String) -> Stmt ! DbError {
+		Stmt.NewForTx(self, sql, (*self.state).limits)
+	}
+
 	/// Executes a `sql_builder.BuiltSql` query within this transaction.
 	pub fun QueryBuilt(self, built: sql_builder.BuiltSql) -> QueryResult ! DbError {
 		let limits = (*self.state).limits

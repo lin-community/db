@@ -1,0 +1,104 @@
+//! Reusable thread-safe prepared statement handle (`Stmt`) over `Database` or `Tx`.
+
+enum StmtTarget {
+	Db(Database)
+	Tx(Tx)
+}
+
+struct StmtState {
+	sql: String
+	target: StmtTarget
+	closed: Bool
+}
+
+/// Thread-safe prepared statement handle validating SQL length budgets upfront and
+/// enforcing fail-closed rejection after `Close()`.
+pub struct Stmt {
+	state: ^StmtState
+	lock: DbLock
+}
+
+def Stmt {
+	fun NewForDatabase(db: Database, sql: String) -> Stmt ! DbError {
+		if sql.Len() == 0 {
+			return .Err(DbError.InvalidConfig("db: prepared statement SQL must not be empty"))
+		}
+		try CheckSqlAndParams(sql, 0, db.Limits())
+		if let .Some(p) = db.Pool() {
+			if p.IsClosed() {
+				return .Err(DbError.ConnClosed("db: connection pool is closed"))
+			}
+		}
+		let st = box StmtState{ sql: sql; target: .Db(db); closed: false }
+		.Ok(Stmt{ state: st; lock: NewLock() })
+	}
+
+	fun NewForTx(tx: Tx, sql: String, limits: DbLimits) -> Stmt ! DbError {
+		if sql.Len() == 0 {
+			return .Err(DbError.InvalidConfig("db: prepared statement SQL must not be empty"))
+		}
+		try CheckSqlAndParams(sql, 0, limits)
+		if tx.IsClosed() {
+			return .Err(DbError.TxClosed("db: transaction is closed"))
+		}
+		let st = box StmtState{ sql: sql; target: .Tx(tx); closed: false }
+		.Ok(Stmt{ state: st; lock: NewLock() })
+	}
+
+	/// Returns the SQL text bound to this prepared statement.
+	pub fun Sql(self) -> String {
+		(*self.state).sql
+	}
+
+	/// Returns `true` if `Close()` has been called on this statement.
+	pub fun IsClosed(self) -> Bool {
+		let lock = self.lock
+		AcquireLock(lock)
+		defer {
+			ReleaseLock(lock)
+		}
+		(*self.state).closed
+	}
+
+	/// Executes the prepared statement as a parameterized query.
+	pub fun Query(self, params: List[DbValue]) -> QueryResult ! DbError {
+		let lock = self.lock
+		AcquireLock(lock)
+		if (*self.state).closed {
+			ReleaseLock(lock)
+			return .Err(DbError.ConnClosed("db: prepared statement is closed"))
+		}
+		let sql = (*self.state).sql
+		let target = (*self.state).target
+		ReleaseLock(lock)
+		match target {
+			.Db(db) => db.Query(sql, params)
+			.Tx(tx) => tx.Query(sql, params)
+		}
+	}
+
+	/// Executes the prepared statement as a parameterized command.
+	pub fun Exec(self, params: List[DbValue]) -> ExecResult ! DbError {
+		let lock = self.lock
+		AcquireLock(lock)
+		if (*self.state).closed {
+			ReleaseLock(lock)
+			return .Err(DbError.ConnClosed("db: prepared statement is closed"))
+		}
+		let sql = (*self.state).sql
+		let target = (*self.state).target
+		ReleaseLock(lock)
+		match target {
+			.Db(db) => db.Exec(sql, params)
+			.Tx(tx) => tx.Exec(sql, params)
+		}
+	}
+
+	/// Closes the prepared statement (idempotent). Subsequent `Query`/`Exec` fail closed with `ConnClosed`.
+	pub fun Close(self) {
+		let lock = self.lock
+		AcquireLock(lock)
+		(*self.state).closed = true
+		ReleaseLock(lock)
+	}
+}

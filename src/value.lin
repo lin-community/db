@@ -285,6 +285,56 @@ def Row {
 		}
 	}
 
+	/// Reads nullable column `name` as `?I64` (`Null` -> `.Ok(.None)`, wrong non-null type -> `.TypeMismatch`).
+	pub fun GetIntOpt(self, name: String) -> ?I64 ! DbError {
+		let v = try self.RequireByName(name)
+		match v {
+			.Null => .Ok(.None)
+			.Int(n) => .Ok(.Some(n))
+			_ => .Err(DbError.TypeMismatch("db: column '" + name + "' expected int or null, got " + v.TypeName()))
+		}
+	}
+
+	/// Reads nullable column `name` as `?String` (`Null` -> `.Ok(.None)`, wrong non-null type -> `.TypeMismatch`).
+	pub fun GetStrOpt(self, name: String) -> ?String ! DbError {
+		let v = try self.RequireByName(name)
+		match v {
+			.Null => .Ok(.None)
+			.Text(s) => .Ok(.Some(s))
+			_ => .Err(DbError.TypeMismatch("db: column '" + name + "' expected text or null, got " + v.TypeName()))
+		}
+	}
+
+	/// Reads nullable column `name` as `?Bool` (`Null` -> `.Ok(.None)`, wrong non-null type -> `.TypeMismatch`).
+	pub fun GetBoolOpt(self, name: String) -> ?Bool ! DbError {
+		let v = try self.RequireByName(name)
+		match v {
+			.Null => .Ok(.None)
+			.Bool(b) => .Ok(.Some(b))
+			_ => .Err(DbError.TypeMismatch("db: column '" + name + "' expected bool or null, got " + v.TypeName()))
+		}
+	}
+
+	/// Reads nullable column `name` as `?F64` (`Null` -> `.Ok(.None)`, wrong non-null type -> `.TypeMismatch`).
+	pub fun GetFloatOpt(self, name: String) -> ?F64 ! DbError {
+		let v = try self.RequireByName(name)
+		match v {
+			.Null => .Ok(.None)
+			.Float(f) => .Ok(.Some(f))
+			_ => .Err(DbError.TypeMismatch("db: column '" + name + "' expected float or null, got " + v.TypeName()))
+		}
+	}
+
+	/// Reads nullable column `name` as `?List[U8]` (`Null` -> `.Ok(.None)`, wrong non-null type -> `.TypeMismatch`).
+	pub fun GetBytesOpt(self, name: String) -> ?List[U8] ! DbError {
+		let v = try self.RequireByName(name)
+		match v {
+			.Null => .Ok(.None)
+			.Bytes(bs) => .Ok(.Some(bs))
+			_ => .Err(DbError.TypeMismatch("db: column '" + name + "' expected bytes or null, got " + v.TypeName()))
+		}
+	}
+
 	/// Returns `true` if column `name` is SQL `NULL` or missing.
 	pub fun IsNull(self, name: String) -> Bool {
 		match self.GetByName(name) {

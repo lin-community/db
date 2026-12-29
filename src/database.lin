@@ -125,6 +125,11 @@ def Database {
 		conn.ExecParams(sql, params)
 	}
 
+	/// Prepares a reusable parameterized statement bound to this `Database` handle.
+	pub fun Prepare(self, sql: String) -> Stmt ! DbError {
+		Stmt.NewForDatabase(self, sql)
+	}
+
 	/// Executes a `sql_builder.BuiltSql` query using an acquired connection.
 	pub fun QueryBuilt(self, built: sql_builder.BuiltSql) -> QueryResult ! DbError {
 		let params = try ConvertSqlParams(built.params, self.limits)
