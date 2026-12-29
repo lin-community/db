@@ -1,6 +1,8 @@
 # db
 
-Pure-Lin unified database abstraction layer modeled after Go's `database/sql` and Java JDBC-lite. Built for [Lin](https://github.com/linlang-dev/lin) `>=0.20.0`.
+English | [简体中文](README.zh-CN.md)
+
+Pure-Lin unified database abstraction layer modeled after Go's `database/sql` and Java JDBC-lite. Built for [Lin](https://github.com/linlang-dev/lin) `>=0.22.0`.
 
 ## Features
 
@@ -21,7 +23,7 @@ Add `db` to `lin.toml`:
 
 ```toml
 [dependencies]
-"lin-community/db" = ">=0.2.0"
+"lin-community/db" = "0.2.0"
 ```
 
 ## Quick Start

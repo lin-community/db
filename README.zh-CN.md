@@ -1,6 +1,8 @@
 # db
 
-纯 Lin 实现的统一数据库抽象层，对标 Go `database/sql` 与 Java JDBC-lite，面向 [Lin](https://github.com/linlang-dev/lin) `>=0.20.0`。
+[English](README.md) | 简体中文
+
+纯 Lin 实现的统一数据库抽象层，对标 Go `database/sql` 与 Java JDBC-lite，面向 [Lin](https://github.com/linlang-dev/lin) `>=0.22.0`。
 
 ## 核心能力
 
@@ -21,7 +23,7 @@
 
 ```toml
 [dependencies]
-"lin-community/db" = ">=0.2.0"
+"lin-community/db" = "0.2.0"
 ```
 
 ## 快速上手
