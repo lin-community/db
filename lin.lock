@@ -4,8 +4,8 @@ version = 1
 [[package]]
 name = "sql_builder"
 git = "https://github.com/lin-community/sql-builder.git"
-requested = "version:>=0.1.0"
-rev = "6f9d578377d5258a02eeeeb60bcaf6dadb4163bd"
+requested = "version:>=0.1.4"
+rev = "428b5d1b56738d4eec4b1f5fc7ee4e36122f490d"
 pkg = "lin-community/sql-builder"
-version = "0.1.1"
+version = "0.1.4"
 registry = "https://linlang-dev.github.io/packages"

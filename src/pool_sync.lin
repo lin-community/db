@@ -4,26 +4,23 @@
 
 import core.atomic
 
-/// Internal binary semaphore lock backed by a capacity-1 `Channel[Bool]`.
+/// Internal mutual exclusion lock backed by built-in `Mutex[Bool]`.
 struct DbLock {
-	ch: Channel[Bool]
+	mu: Mutex[Bool]
 }
 
-/// Creates a pre-seeded capacity-1 `Channel[Bool]` binary semaphore.
+/// Creates a new `DbLock`.
+@Inline
 fun NewLock() -> DbLock {
-	let ch = Channel[Bool].New(1)
-	_ = ch.TrySend(true)
-	DbLock{ ch: ch }
+	DbLock{ mu: Mutex[Bool].New(false) }
 }
 
-/// Acquires the binary semaphore.
-fun AcquireLock(lock: DbLock) {
-	_ = <-lock.ch
-}
-
-/// Releases the binary semaphore.
-fun ReleaseLock(lock: DbLock) {
-	_ = lock.ch.TrySend(true)
+def DbLock {
+	/// Executes `fn` while holding this lock.
+	@Inline
+	fun Run[T](self, fn: (^Bool) -> T) -> T {
+		self.mu.With(fn)
+	}
 }
 
 /// Atomic generation counter embedded in `PoolSlot`.
@@ -31,14 +28,17 @@ struct SlotGen {
 	val: atomic.I64
 }
 
+@Inline
 fun NewSlotGen(v: I64) -> SlotGen {
 	SlotGen{ val: atomic.I64.New(v) }
 }
 
+@Inline
 fun SlotGenLoad(slot: ^PoolSlot) -> I64 {
 	(*slot).gen.val.Load()
 }
 
+@Inline
 fun SlotGenStore(slot: ^PoolSlot, v: I64) {
 	(*slot).gen.val.Store(v)
 }
@@ -58,31 +58,29 @@ fun SendWaiterOutcome(w: ^PoolWaiter, outcome: WaitOutcome) {
 	_ = (*w).ch.TrySend(outcome)
 }
 
-/// Suspends the current coroutine on a waiter channel up to `timeoutMs` (0 = wait indefinitely).
-fun WaitForPoolSlot(
+enum EnqueueWait {
+	TimedOut
+	Queued(^PoolWaiter, I64)
+}
+
+/// Enqueues a waiter while `lock` is already held by the caller (atomic with saturation check).
+fun EnqueuePoolWaiterLocked(st: ^PoolState, timeoutMs: I64) -> EnqueueWait {
+	(*st).waitCount += 1
+	let w = NewPoolWaiter()
+	(*st).waiters.Push(w)
+	EnqueueWait.Queued(w, timeoutMs)
+}
+
+/// Suspends the current coroutine on an already-enqueued waiter channel outside `lock`.
+fun AwaitPoolWaiter(
 	pool: ConnectionPool,
 	st: ^PoolState,
 	lock: DbLock,
-	startMs: I64,
-	nowMs: I64,
+	w: ^PoolWaiter,
+	remMs: I64,
 	timeoutMs: I64,
 ) -> WaitResult {
-	var remMs: I64 = 0
-	if timeoutMs > 0 {
-		remMs = RemainingMs(startMs, nowMs, timeoutMs)
-		if remMs <= 0 {
-			(*st).waitCount += 1
-			(*st).waitTimeoutCount += 1
-			ReleaseLock(lock)
-			return .TimedOut
-		}
-	}
-	(*st).waitCount += 1
-	let w = NewPoolWaiter()
 	let wch = (*w).ch
-	(*st).waiters.Push(w)
-	ReleaseLock(lock)
-
 	let rec: TryRecv[WaitOutcome] = if timeoutMs > 0 {
 		wch.RecvTimeoutMs(remMs)
 	} else {
@@ -91,7 +89,6 @@ fun WaitForPoolSlot(
 			.None => .Closed
 		}
 	}
-
 	match rec {
 		.Ok(outcome) => {
 			match outcome {
@@ -112,36 +109,39 @@ fun HandleWaiterTimeout(
 	w: ^PoolWaiter,
 	wch: Channel[WaitOutcome],
 ) -> WaitResult {
-	AcquireLock(lock)
-	if (*w).delivered {
-		ReleaseLock(lock)
-		match <-wch {
-			.Some(outcome) => {
-				match outcome {
-					.Conn(slot) => {
-						let gen = SlotGenLoad(slot)
-						pool.ReturnSlot(slot, gen, false)
-					}
-					.Slot => {
-						pool.ReleaseReservedSlot()
-					}
-					.Closed => {
-						return .PoolClosed
-					}
-				}
-			}
-			.None => {
-				return .PoolClosed
-			}
+	let wasDelivered = lock.Run { _ =>
+		if (*w).delivered {
+			return true
 		}
-		AcquireLock(lock)
+		(*w).cancelled = true
 		(*st).waitTimeoutCount += 1
-		ReleaseLock(lock)
+		PruneCancelledWaiters(st)
+		false
+	}
+	if !wasDelivered {
 		return .TimedOut
 	}
-	(*w).cancelled = true
-	(*st).waitTimeoutCount += 1
-	PruneCancelledWaiters(st)
-	ReleaseLock(lock)
+	match <-wch {
+		.Some(outcome) => {
+			match outcome {
+				.Conn(slot) => {
+					let gen = SlotGenLoad(slot)
+					pool.ReturnSlot(slot, gen, false)
+				}
+				.Slot => {
+					pool.ReleaseReservedSlot()
+				}
+				.Closed => {
+					return .PoolClosed
+				}
+			}
+		}
+		.None => {
+			return .PoolClosed
+		}
+	}
+	lock.Run { _ =>
+		(*st).waitTimeoutCount += 1
+	}
 	.TimedOut
 }

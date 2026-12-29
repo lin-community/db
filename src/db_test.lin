@@ -518,3 +518,95 @@ fun TestTenThousandRowsMappingAndSum(t: ^testing.Test) {
 	t.Equal(sum, expected, "sum conservation over 10k rows")
 	t.Equal(mock.ActiveConns(), 0, "no leaked connection")
 }
+
+@Test
+fun TestRowLookupSmallWideAndEdgeNames(t: ^testing.Test) {
+	// Small row (<= 12 columns): empty, 1-byte, 2-byte, 3+-byte, UTF-8, duplicate first-occurrence, missing.
+	let smallCols = [
+		ColumnMeta.New("", "int"),
+		ColumnMeta.New("a", "int"),
+		ColumnMeta.New("id", "int"),
+		ColumnMeta.New("user_name", "text"),
+		ColumnMeta.New("dup", "int"),
+		ColumnMeta.New("dup", "int"),
+		ColumnMeta.New("中文", "text"),
+	]
+	let smallRow = Row.New(smallCols, [.Int(10), .Int(11), .Int(12), .Text("alice"), .Int(100), .Int(200), .Text("ok")])
+	t.Equal(
+		match smallRow.GetInt("") {
+			.Ok(v) => v
+			.Err(_) => -1
+		},
+		10,
+		"empty col",
+	)
+	t.Equal(
+		match smallRow.GetInt("a") {
+			.Ok(v) => v
+			.Err(_) => -1
+		},
+		11,
+		"1-byte col",
+	)
+	t.Equal(
+		match smallRow.GetInt("id") {
+			.Ok(v) => v
+			.Err(_) => -1
+		},
+		12,
+		"2-byte col",
+	)
+	t.Equal(
+		match smallRow.GetStr("user_name") {
+			.Ok(v) => v
+			.Err(_) => ""
+		},
+		"alice",
+		"long col",
+	)
+	t.Equal(
+		match smallRow.GetInt("dup") {
+			.Ok(v) => v
+			.Err(_) => -1
+		},
+		100,
+		"first-occurrence dup",
+	)
+	t.Equal(
+		match smallRow.GetStr("中文") {
+			.Ok(v) => v
+			.Err(_) => ""
+		},
+		"ok",
+		"utf8 col",
+	)
+	t.Equal(smallRow.ColumnIndex("missing").IsNone(), true, "missing col")
+
+	// Wide row (> 12 columns): uses O(1) colIndex map path.
+	let wideCols = List[ColumnMeta].WithCapacity(20)
+	let wideVals = List[DbValue].WithCapacity(20)
+	var i: I64 = 0
+	for i < 20 {
+		wideCols.Push(ColumnMeta.New("col_" + i.ToString(), "int"))
+		wideVals.Push(.Int(i * 3))
+		i += 1
+	}
+	let wideRow = Row.New(wideCols, wideVals)
+	t.Equal(
+		match wideRow.GetInt("col_0") {
+			.Ok(v) => v
+			.Err(_) => -1
+		},
+		0,
+		"wide col_0",
+	)
+	t.Equal(
+		match wideRow.GetInt("col_19") {
+			.Ok(v) => v
+			.Err(_) => -1
+		},
+		57,
+		"wide col_19",
+	)
+	t.Equal(wideRow.ColumnIndex("col_20").IsNone(), true, "wide missing")
+}

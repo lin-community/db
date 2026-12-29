@@ -35,9 +35,30 @@ def DbErrorKind: ToString {
 	}
 }
 
+@NoGC
+@Inline
+fun DbErrorKindTag(k: DbErrorKind) -> I64 {
+	match k {
+		.Connect => 0
+		.Auth => 1
+		.Query => 2
+		.Constraint => 3
+		.NotFound => 4
+		.TxClosed => 5
+		.ConnClosed => 6
+		.TypeMismatch => 7
+		.Timeout => 8
+		.LimitExceeded => 9
+		.InvalidConfig => 10
+		.Io => 11
+	}
+}
+
 def DbErrorKind: Eq {
+	@NoGC
+	@Inline
 	pub fun Eq(self, other: DbErrorKind) -> Bool {
-		self.ToString() == other.ToString()
+		DbErrorKindTag(self) == DbErrorKindTag(other)
 	}
 }
 
@@ -126,22 +147,21 @@ def DbError: ToString {
 
 /// Validates a SQL savepoint identifier against `[A-Za-z_][A-Za-z0-9_]{0,63}`.
 pub fun ValidateSavepointName(name: String) -> Unit ! DbError {
-	let bytes = name.Bytes()
-	let n = bytes.Len()
+	let n = name.Len()
 	if n == 0 {
 		return .Err(DbError.InvalidConfig("db: savepoint name must not be empty"))
 	}
 	if n > 64 {
 		return .Err(DbError.InvalidConfig("db: savepoint name exceeds 64 bytes"))
 	}
-	let first = bytes[0]
+	let first = name.ByteAt(0)
 	let firstOk = (first >= b'A' && first <= b'Z') || (first >= b'a' && first <= b'z') || first == b'_'
 	if !firstOk {
 		return .Err(DbError.InvalidConfig("db: savepoint name must start with ASCII letter or '_'"))
 	}
 	var i: I64 = 1
 	for i < n {
-		let b = bytes[i]
+		let b = name.ByteAt(i)
 		let ok = (b >= b'A' && b <= b'Z') || (b >= b'a' && b <= b'z') || (b >= b'0' && b <= b'9') || b == b'_'
 		if !ok {
 			return .Err(DbError.InvalidConfig("db: savepoint name contains forbidden character"))

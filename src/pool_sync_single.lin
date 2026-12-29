@@ -4,16 +4,19 @@
 
 /// No-op lock on single-threaded targets (`wasm32-wasi`, `js-none`).
 struct DbLock {
-	_unused: Bool
+	dummy: ^Bool
 }
 
 fun NewLock() -> DbLock {
-	DbLock{ _unused: false }
+	DbLock{ dummy: box false }
 }
 
-fun AcquireLock(_lock: DbLock) {}
-
-fun ReleaseLock(_lock: DbLock) {}
+def DbLock {
+	@Inline
+	fun Run[T](self, fn: (^Bool) -> T) -> T {
+		fn(self.dummy)
+	}
+}
 
 /// Non-atomic generation counter on single-threaded targets.
 struct SlotGen {
@@ -40,17 +43,26 @@ struct PoolWaiter {
 
 fun SendWaiterOutcome(_w: ^PoolWaiter, _outcome: WaitOutcome) {}
 
-/// Immediately returns `.TimedOut` on single-threaded targets instead of deadlocking.
-fun WaitForPoolSlot(
-	_pool: ConnectionPool,
-	st: ^PoolState,
-	lock: DbLock,
-	_startMs: I64,
-	_nowMs: I64,
-	_timeoutMs: I64,
-) -> WaitResult {
+enum EnqueueWait {
+	TimedOut
+	Queued(^PoolWaiter, I64)
+}
+
+/// Immediately reports timeout on single-threaded targets instead of deadlocking.
+fun EnqueuePoolWaiterLocked(st: ^PoolState, _timeoutMs: I64) -> EnqueueWait {
 	(*st).waitCount += 1
 	(*st).waitTimeoutCount += 1
-	ReleaseLock(lock)
+	EnqueueWait.TimedOut
+}
+
+/// Unreachable on single-threaded targets since `EnqueuePoolWaiterLocked` returns `.TimedOut`.
+fun AwaitPoolWaiter(
+	_pool: ConnectionPool,
+	_st: ^PoolState,
+	_lock: DbLock,
+	_w: ^PoolWaiter,
+	_remMs: I64,
+	_timeoutMs: I64,
+) -> WaitResult {
 	.TimedOut
 }

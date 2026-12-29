@@ -52,26 +52,19 @@ def Stmt {
 
 	/// Returns `true` if `Close()` has been called on this statement.
 	pub fun IsClosed(self) -> Bool {
-		let lock = self.lock
-		AcquireLock(lock)
-		defer {
-			ReleaseLock(lock)
-		}
-		(*self.state).closed
+		let st = self.state
+		self.lock.Run { _ => (*st).closed }
 	}
 
 	/// Executes the prepared statement as a parameterized query.
 	pub fun Query(self, params: List[DbValue]) -> QueryResult ! DbError {
-		let lock = self.lock
-		AcquireLock(lock)
-		if (*self.state).closed {
-			ReleaseLock(lock)
+		let st = self.state
+		let closed = self.lock.Run { _ => (*st).closed }
+		if closed {
 			return .Err(DbError.ConnClosed("db: prepared statement is closed"))
 		}
-		let sql = (*self.state).sql
-		let target = (*self.state).target
-		ReleaseLock(lock)
-		match target {
+		let sql = (*st).sql
+		match (*st).target {
 			.Db(db) => db.Query(sql, params)
 			.Tx(tx) => tx.Query(sql, params)
 		}
@@ -79,16 +72,13 @@ def Stmt {
 
 	/// Executes the prepared statement as a parameterized command.
 	pub fun Exec(self, params: List[DbValue]) -> ExecResult ! DbError {
-		let lock = self.lock
-		AcquireLock(lock)
-		if (*self.state).closed {
-			ReleaseLock(lock)
+		let st = self.state
+		let closed = self.lock.Run { _ => (*st).closed }
+		if closed {
 			return .Err(DbError.ConnClosed("db: prepared statement is closed"))
 		}
-		let sql = (*self.state).sql
-		let target = (*self.state).target
-		ReleaseLock(lock)
-		match target {
+		let sql = (*st).sql
+		match (*st).target {
 			.Db(db) => db.Exec(sql, params)
 			.Tx(tx) => tx.Exec(sql, params)
 		}
@@ -96,9 +86,9 @@ def Stmt {
 
 	/// Closes the prepared statement (idempotent). Subsequent `Query`/`Exec` fail closed with `ConnClosed`.
 	pub fun Close(self) {
-		let lock = self.lock
-		AcquireLock(lock)
-		(*self.state).closed = true
-		ReleaseLock(lock)
+		let st = self.state
+		self.lock.Run { _ =>
+			(*st).closed = true
+		}
 	}
 }

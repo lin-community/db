@@ -10,7 +10,7 @@ struct TxState {
 	rolledBack: Bool
 }
 
-/// Active database transaction backed by boxed state and a `Channel[Bool](1)` lock.
+/// Active database transaction backed by boxed state and an internal mutual exclusion lock.
 ///
 /// After `Commit`, calling `Rollback` is a safe no-op. Any query, exec, savepoint,
 /// or second commit after the transaction is closed returns `DbErrorKind.TxClosed`.
@@ -34,74 +34,54 @@ def Tx {
 
 	/// Returns `true` if this transaction has been closed (committed, rolled back, or finalized).
 	pub fun IsClosed(self) -> Bool {
-		let lock = self.lock
-		AcquireLock(lock)
-		defer {
-			ReleaseLock(lock)
-		}
-		(*self.state).closed
+		let st = self.state
+		self.lock.Run { _ => (*st).closed }
 	}
 
 	/// Returns `true` if this transaction has been successfully committed.
 	fun IsCommitted(self) -> Bool {
-		let lock = self.lock
-		AcquireLock(lock)
-		defer {
-			ReleaseLock(lock)
-		}
-		(*self.state).committed
+		let st = self.state
+		self.lock.Run { _ => (*st).committed }
 	}
 
 	/// Returns `true` if this transaction has been committed, rolled back, or closed (single lock acquire).
 	fun IsDone(self) -> Bool {
-		let lock = self.lock
-		AcquireLock(lock)
-		defer {
-			ReleaseLock(lock)
-		}
-		(*self.state).committed || (*self.state).rolledBack || (*self.state).closed
+		let st = self.state
+		self.lock.Run { _ => (*st).committed || (*st).rolledBack || (*st).closed }
 	}
 
 	/// Returns `true` if this transaction has been rolled back.
 	fun IsRolledBack(self) -> Bool {
-		let lock = self.lock
-		AcquireLock(lock)
-		defer {
-			ReleaseLock(lock)
-		}
-		(*self.state).rolledBack
+		let st = self.state
+		self.lock.Run { _ => (*st).rolledBack }
 	}
 
 	/// Executes a parameterized query within this transaction.
 	pub fun Query(self, sql: String, params: List[DbValue]) -> QueryResult ! DbError {
-		let limits = (*self.state).limits
+		let st = self.state
+		let limits = (*st).limits
 		try CheckSqlAndParams(sql, params.Len(), limits)
-		let lock = self.lock
-		AcquireLock(lock)
-		defer {
-			ReleaseLock(lock)
+		self.lock.Run[QueryResult ! DbError] { _ =>
+			if (*st).closed {
+				return .Err(DbError.TxClosed("db: transaction is closed"))
+			}
+			let res = try (*st).conn.QueryParams(sql, params)
+			try CheckRowCount(res.rows.Len(), limits)
+			.Ok(res)
 		}
-		if (*self.state).closed {
-			return .Err(DbError.TxClosed("db: transaction is closed"))
-		}
-		let res = try (*self.state).conn.QueryParams(sql, params)
-		try CheckRowCount(res.rows.Len(), limits)
-		.Ok(res)
 	}
 
 	/// Executes a parameterized non-query statement within this transaction.
 	pub fun Exec(self, sql: String, params: List[DbValue]) -> ExecResult ! DbError {
-		let limits = (*self.state).limits
+		let st = self.state
+		let limits = (*st).limits
 		try CheckSqlAndParams(sql, params.Len(), limits)
-		let lock = self.lock
-		AcquireLock(lock)
-		defer {
-			ReleaseLock(lock)
+		self.lock.Run[ExecResult ! DbError] { _ =>
+			if (*st).closed {
+				return .Err(DbError.TxClosed("db: transaction is closed"))
+			}
+			(*st).conn.ExecParams(sql, params)
 		}
-		if (*self.state).closed {
-			return .Err(DbError.TxClosed("db: transaction is closed"))
-		}
-		(*self.state).conn.ExecParams(sql, params)
 	}
 
 	/// Prepares a reusable parameterized statement scoped to this transaction.
@@ -126,94 +106,114 @@ def Tx {
 	/// Creates a savepoint with a strictly validated ASCII identifier name.
 	pub fun Savepoint(self, name: String) -> Unit ! DbError {
 		try ValidateSavepointName(name)
-		let lock = self.lock
-		AcquireLock(lock)
-		defer {
-			ReleaseLock(lock)
+		let st = self.state
+		self.lock.Run[Unit ! DbError] { _ =>
+			if (*st).closed {
+				return .Err(DbError.TxClosed("db: transaction is closed"))
+			}
+			_ = try (*st).conn.ExecParams("SAVEPOINT " + name, [])
+			.Ok(.())
 		}
-		if (*self.state).closed {
-			return .Err(DbError.TxClosed("db: transaction is closed"))
-		}
-		_ = try (*self.state).conn.ExecParams("SAVEPOINT " + name, [])
-		.Ok(.())
 	}
 
 	/// Releases an existing savepoint with a strictly validated ASCII identifier name.
 	pub fun ReleaseSavepoint(self, name: String) -> Unit ! DbError {
 		try ValidateSavepointName(name)
-		let lock = self.lock
-		AcquireLock(lock)
-		defer {
-			ReleaseLock(lock)
+		let st = self.state
+		self.lock.Run[Unit ! DbError] { _ =>
+			if (*st).closed {
+				return .Err(DbError.TxClosed("db: transaction is closed"))
+			}
+			_ = try (*st).conn.ExecParams("RELEASE SAVEPOINT " + name, [])
+			.Ok(.())
 		}
-		if (*self.state).closed {
-			return .Err(DbError.TxClosed("db: transaction is closed"))
-		}
-		_ = try (*self.state).conn.ExecParams("RELEASE SAVEPOINT " + name, [])
-		.Ok(.())
 	}
 
 	/// Rolls back the transaction to an existing savepoint with a strictly validated name.
 	pub fun RollbackTo(self, name: String) -> Unit ! DbError {
 		try ValidateSavepointName(name)
-		let lock = self.lock
-		AcquireLock(lock)
-		defer {
-			ReleaseLock(lock)
+		let st = self.state
+		self.lock.Run[Unit ! DbError] { _ =>
+			if (*st).closed {
+				return .Err(DbError.TxClosed("db: transaction is closed"))
+			}
+			_ = try (*st).conn.ExecParams("ROLLBACK TO SAVEPOINT " + name, [])
+			.Ok(.())
 		}
-		if (*self.state).closed {
-			return .Err(DbError.TxClosed("db: transaction is closed"))
-		}
-		_ = try (*self.state).conn.ExecParams("ROLLBACK TO SAVEPOINT " + name, [])
-		.Ok(.())
 	}
 
 	/// Commits the transaction. Calling `Commit` on a closed transaction returns `TxClosed`.
 	pub fun Commit(self) -> Unit ! DbError {
-		let lock = self.lock
-		AcquireLock(lock)
-		defer {
-			ReleaseLock(lock)
-		}
 		let st = self.state
-		if (*st).closed {
-			return .Err(DbError.TxClosed("db: transaction is closed"))
+		self.lock.Run[Unit ! DbError] { _ =>
+			if (*st).closed {
+				return .Err(DbError.TxClosed("db: transaction is closed"))
+			}
+			try (*st).conn.Commit()
+			(*st).closed = true
+			(*st).committed = true
+			.Ok(.())
 		}
-		try (*st).conn.Commit()
-		(*st).closed = true
-		(*st).committed = true
-		.Ok(.())
 	}
 
 	/// Rolls back the transaction.
 	///
 	/// Calling `Rollback` after a successful `Commit` or prior `Rollback` is a safe no-op.
 	pub fun Rollback(self) -> Unit ! DbError {
-		let lock = self.lock
-		AcquireLock(lock)
-		defer {
-			ReleaseLock(lock)
-		}
 		let st = self.state
-		if (*st).committed || (*st).rolledBack {
-			return .Ok(.())
+		self.lock.Run[Unit ! DbError] { _ =>
+			if (*st).committed || (*st).rolledBack {
+				return .Ok(.())
+			}
+			if (*st).closed {
+				return .Err(DbError.TxClosed("db: transaction is closed"))
+			}
+			let res = (*st).conn.Rollback()
+			(*st).closed = true
+			(*st).rolledBack = true
+			res
 		}
-		if (*st).closed {
-			return .Err(DbError.TxClosed("db: transaction is closed"))
+	}
+
+	/// Single-lock commit-if-open + finalize helper for `WithTx`, closing the connection outside the lock.
+	fun CommitIfOpenAndClose(self) -> Unit ! DbError {
+		let st = self.state
+		let res = self.lock.Run[Unit ! DbError] { _ =>
+			if !(*st).committed && !(*st).rolledBack && !(*st).closed {
+				if let .Err(ce) = (*st).conn.Commit() {
+					_ = (*st).conn.Rollback()
+					(*st).closed = true
+					(*st).rolledBack = true
+					return .Err(ce)
+				}
+				(*st).committed = true
+			}
+			(*st).closed = true
+			.Ok(.())
 		}
-		let res = (*st).conn.Rollback()
-		(*st).closed = true
-		(*st).rolledBack = true
+		(*st).conn.Close()
 		res
+	}
+
+	/// Single-lock rollback-if-open + finalize helper for `WithTx`, closing the connection outside the lock.
+	fun RollbackIfOpenAndClose(self) {
+		let st = self.state
+		self.lock.Run { _ =>
+			if !(*st).committed && !(*st).rolledBack && !(*st).closed {
+				_ = (*st).conn.Rollback()
+				(*st).rolledBack = true
+			}
+			(*st).closed = true
+		}
+		(*st).conn.Close()
 	}
 
 	/// Marks the transaction closed and closes the underlying connection handle.
 	fun FinalizeClose(self) {
-		let lock = self.lock
-		AcquireLock(lock)
-		let conn = (*self.state).conn
-		(*self.state).closed = true
-		ReleaseLock(lock)
-		conn.Close()
+		let st = self.state
+		self.lock.Run { _ =>
+			(*st).closed = true
+		}
+		(*st).conn.Close()
 	}
 }

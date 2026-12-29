@@ -159,32 +159,16 @@ def Database {
 		let runRes = recover { fn(tx) }
 		match runRes {
 			.Err(panicMsg) => {
-				if !tx.IsDone() {
-					_ = tx.Rollback()
-				}
-				tx.FinalizeClose()
+				tx.RollbackIfOpenAndClose()
 				panic panicMsg
 			}
 			.Ok(inner) => {
 				match inner {
 					.Err(e) => {
-						if !tx.IsDone() {
-							_ = tx.Rollback()
-						}
-						tx.FinalizeClose()
+						tx.RollbackIfOpenAndClose()
 						.Err(e)
 					}
-					.Ok(_) => {
-						if !tx.IsDone() {
-							if let .Err(ce) = tx.Commit() {
-								_ = tx.Rollback()
-								tx.FinalizeClose()
-								return .Err(ce)
-							}
-						}
-						tx.FinalizeClose()
-						.Ok(.())
-					}
+					.Ok(_) => tx.CommitIfOpenAndClose()
 				}
 			}
 		}

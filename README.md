@@ -23,7 +23,7 @@ Add `db` to `lin.toml`:
 
 ```toml
 [dependencies]
-"lin-community/db" = "0.2.0"
+"lin-community/db" = "0.2.2"
 ```
 
 ## Quick Start
@@ -85,16 +85,16 @@ let pgDb: db.Database = try postgres.OpenDatabase("postgres://user:pass@127.0.0.
 
 ## Performance Baselines
 
-Measured with `lin bench --samples 5 .` on `Lin 0.22.0-dev` (`aarch64-macos`, uncontended):
+Measured with `lin bench . --samples 5 --time 200ms` on Apple Silicon (`aarch64-macos`, `Lin 0.22.0-rc.1`, uncontended):
 
-| Benchmark | Median | Mean | B/op | allocs/op |
-|---|---:|---:|---:|---:|
-| `BenchConvertParams100` | `2.0 us` | `2.1 us` | `2.7 KB` | `2` |
-| `BenchRowLookupByName1k` | `69.8 us` | `70.1 us` | `0 B` | `0` |
-| `BenchQueryBuiltMock100Rows` | `1.5 us` | `1.5 us` | `305 B` | `8` |
-| `BenchWithTxCommit` | `2.3 us` | `2.4 us` | `445 B` | `11` |
-| `BenchPoolAcquireRelease` | `238.0 ns` | `238.5 ns` | `0 B` | `0` |
-| `BenchPoolWithConn` | `284.0 ns` | `283.6 ns` | `0 B` | `0` |
+| Benchmark | `0.2.1` Baseline | `0.2.2` Optimized | Speedup | B/op | allocs/op |
+|---|---:|---:|---:|---:|---:|
+| `BenchRowLookupByName1k` | `70.6 us` | `24.0 us` | `2.94x` | `0 B` | `0` |
+| `BenchPoolAcquireRelease` | `244.4 ns` | `203.2 ns` | `1.20x` | `0 B` | `0` |
+| `BenchWithTxCommit` | `2.3 us` (`450 B`) | `2.0 us` | `1.15x` | `384 B` | `11` |
+| `BenchConvertParams100` | `1.9 us` | `1.7 us` | `1.12x` | `2.7 KB` | `2` |
+| `BenchQueryBuiltMock100Rows` | `1.5 us` (`305 B`) | `1.4 us` | `1.07x` | `272 B` | `8` |
+| `BenchPoolWithConn` | `262.7 ns` | `245.9 ns` | `1.07x` | `0 B` | `0` |
 
 ## Known Limitations
 

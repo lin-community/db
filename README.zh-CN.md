@@ -23,7 +23,7 @@
 
 ```toml
 [dependencies]
-"lin-community/db" = "0.2.0"
+"lin-community/db" = "0.2.2"
 ```
 
 ## 快速上手
@@ -85,16 +85,16 @@ let pgDb: db.Database = try postgres.OpenDatabase("postgres://user:pass@127.0.0.
 
 ## 性能基线（Performance Baselines）
 
-在 `Lin 0.22.0-dev`（`aarch64-macos`，无并发争抢）下执行 `lin bench --samples 5 .` 实测结果：
+在 Apple Silicon（`aarch64-macos`，`Lin 0.22.0-rc.1`，无并发争抢）下执行 `lin bench . --samples 5 --time 200ms` 实测结果：
 
-| 基准用例 | 中位数 (Median) | 均值 (Mean) | B/op | allocs/op |
-|---|---:|---:|---:|---:|
-| `BenchConvertParams100` | `2.0 us` | `2.1 us` | `2.7 KB` | `2` |
-| `BenchRowLookupByName1k` | `69.8 us` | `70.1 us` | `0 B` | `0` |
-| `BenchQueryBuiltMock100Rows` | `1.5 us` | `1.5 us` | `305 B` | `8` |
-| `BenchWithTxCommit` | `2.3 us` | `2.4 us` | `445 B` | `11` |
-| `BenchPoolAcquireRelease` | `238.0 ns` | `238.5 ns` | `0 B` | `0` |
-| `BenchPoolWithConn` | `284.0 ns` | `283.6 ns` | `0 B` | `0` |
+| 基准用例 | `0.2.1` 基线 | `0.2.2` 优化后 | 加速比 | B/op | allocs/op |
+|---|---:|---:|---:|---:|---:|
+| `BenchRowLookupByName1k` | `70.6 us` | `24.0 us` | `2.94x` | `0 B` | `0` |
+| `BenchPoolAcquireRelease` | `244.4 ns` | `203.2 ns` | `1.20x` | `0 B` | `0` |
+| `BenchWithTxCommit` | `2.3 us` (`450 B`) | `2.0 us` | `1.15x` | `384 B` | `11` |
+| `BenchConvertParams100` | `1.9 us` | `1.7 us` | `1.12x` | `2.7 KB` | `2` |
+| `BenchQueryBuiltMock100Rows` | `1.5 us` (`305 B`) | `1.4 us` | `1.07x` | `272 B` | `8` |
+| `BenchPoolWithConn` | `262.7 ns` | `245.9 ns` | `1.07x` | `0 B` | `0` |
 
 ## 已知限制（Known Limitations）
 

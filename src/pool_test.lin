@@ -27,94 +27,85 @@ struct FaultyConn {
 
 def FaultyConn: DbConn {
 	pub fun QueryParams(self, _sql: String, _params: List[DbValue]) -> QueryResult ! DbError {
-		let lock = self.lock
-		AcquireLock(lock)
-		defer {
-			ReleaseLock(lock)
+		let st = self.state
+		self.lock.Run[QueryResult ! DbError] { _ =>
+			if (*st).closed {
+				return .Err(DbError.ConnClosed("faulty conn closed"))
+			}
+			if let .Some(e) = (*st).queryErr {
+				return .Err(e)
+			}
+			if !(*st).alive {
+				return .Err(DbError.Io("faulty conn dead"))
+			}
+			.Ok(QueryResult.Empty())
 		}
-		if (*self.state).closed {
-			return .Err(DbError.ConnClosed("faulty conn closed"))
-		}
-		if let .Some(e) = (*self.state).queryErr {
-			return .Err(e)
-		}
-		if !(*self.state).alive {
-			return .Err(DbError.Io("faulty conn dead"))
-		}
-		.Ok(QueryResult.Empty())
 	}
 
 	pub fun ExecParams(self, _sql: String, _params: List[DbValue]) -> ExecResult ! DbError {
-		let lock = self.lock
-		AcquireLock(lock)
-		defer {
-			ReleaseLock(lock)
+		let st = self.state
+		self.lock.Run[ExecResult ! DbError] { _ =>
+			if (*st).closed {
+				return .Err(DbError.ConnClosed("faulty conn closed"))
+			}
+			if let .Some(e) = (*st).queryErr {
+				return .Err(e)
+			}
+			if !(*st).alive {
+				return .Err(DbError.Io("faulty conn dead"))
+			}
+			.Ok(ExecResult{ rowsAffected: 1; lastInsertId: (*st).id })
 		}
-		if (*self.state).closed {
-			return .Err(DbError.ConnClosed("faulty conn closed"))
-		}
-		if let .Some(e) = (*self.state).queryErr {
-			return .Err(e)
-		}
-		if !(*self.state).alive {
-			return .Err(DbError.Io("faulty conn dead"))
-		}
-		.Ok(ExecResult{ rowsAffected: 1; lastInsertId: (*self.state).id })
 	}
 
 	pub fun Begin(self) -> Unit ! DbError {
-		let lock = self.lock
-		AcquireLock(lock)
-		defer {
-			ReleaseLock(lock)
+		let st = self.state
+		self.lock.Run[Unit ! DbError] { _ =>
+			if (*st).closed {
+				return .Err(DbError.ConnClosed("faulty conn closed"))
+			}
+			if let .Some(e) = (*st).beginErr {
+				return .Err(e)
+			}
+			.Ok(.())
 		}
-		if (*self.state).closed {
-			return .Err(DbError.ConnClosed("faulty conn closed"))
-		}
-		if let .Some(e) = (*self.state).beginErr {
-			return .Err(e)
-		}
-		.Ok(.())
 	}
 
 	pub fun Commit(self) -> Unit ! DbError {
-		let lock = self.lock
-		AcquireLock(lock)
-		defer {
-			ReleaseLock(lock)
+		let st = self.state
+		self.lock.Run[Unit ! DbError] { _ =>
+			if (*st).closed {
+				return .Err(DbError.ConnClosed("faulty conn closed"))
+			}
+			if let .Some(e) = (*st).commitErr {
+				return .Err(e)
+			}
+			.Ok(.())
 		}
-		if (*self.state).closed {
-			return .Err(DbError.ConnClosed("faulty conn closed"))
-		}
-		if let .Some(e) = (*self.state).commitErr {
-			return .Err(e)
-		}
-		.Ok(.())
 	}
 
 	pub fun Rollback(self) -> Unit ! DbError {
-		let lock = self.lock
-		AcquireLock(lock)
-		defer {
-			ReleaseLock(lock)
+		let st = self.state
+		self.lock.Run[Unit ! DbError] { _ =>
+			if (*st).closed {
+				return .Err(DbError.ConnClosed("faulty conn closed"))
+			}
+			.Ok(.())
 		}
-		if (*self.state).closed {
-			return .Err(DbError.ConnClosed("faulty conn closed"))
-		}
-		.Ok(.())
 	}
 
 	pub fun Close(self) {
-		let lock = self.lock
-		AcquireLock(lock)
-		if (*self.state).closed {
-			ReleaseLock(lock)
-			return
+		let st = self.state
+		let cbOpt = self.lock.Run[?(() -> Unit)] { _ =>
+			if (*st).closed {
+				return .None
+			}
+			(*st).closed = true
+			.Some((*st).onClose)
 		}
-		(*self.state).closed = true
-		let cb = (*self.state).onClose
-		ReleaseLock(lock)
-		cb()
+		if let .Some(cb) = cbOpt {
+			cb()
+		}
 	}
 }
 
@@ -137,20 +128,18 @@ fun NewCounterBox() -> ^CounterBox {
 }
 
 fun CounterEnter(c: ^CounterBox) {
-	let lock = (*c).lock
-	AcquireLock(lock)
-	(*c).active += 1
-	if (*c).active > (*c).peakActive {
-		(*c).peakActive = (*c).active
+	(*c).lock.Run { _ =>
+		(*c).active += 1
+		if (*c).active > (*c).peakActive {
+			(*c).peakActive = (*c).active
+		}
 	}
-	ReleaseLock(lock)
 }
 
 fun CounterLeave(c: ^CounterBox) {
-	let lock = (*c).lock
-	AcquireLock(lock)
-	(*c).active -= 1
-	ReleaseLock(lock)
+	(*c).lock.Run { _ =>
+		(*c).active -= 1
+	}
 }
 
 // ============================================================================
