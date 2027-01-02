@@ -18,6 +18,23 @@ def DbLock {
 	}
 }
 
+/// Zero-alloc no-op pool lock on single-threaded targets.
+struct PoolLock {
+	_pad: U8
+}
+
+fun NewPoolLock() -> PoolLock {
+	PoolLock{ _pad: 0u8 }
+}
+
+def PoolLock {
+	@Inline
+	fun Lock(self) {}
+
+	@Inline
+	fun Unlock(self) {}
+}
+
 /// Non-atomic generation counter on single-threaded targets.
 struct SlotGen {
 	val: I64
@@ -59,7 +76,7 @@ fun EnqueuePoolWaiterLocked(st: ^PoolState, _timeoutMs: I64) -> EnqueueWait {
 fun AwaitPoolWaiter(
 	_pool: ConnectionPool,
 	_st: ^PoolState,
-	_lock: DbLock,
+	_lock: PoolLock,
 	_w: ^PoolWaiter,
 	_remMs: I64,
 	_timeoutMs: I64,

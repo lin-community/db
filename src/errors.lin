@@ -71,66 +71,79 @@ pub struct DbError {
 
 def DbError {
 	/// Constructs a `DbError` with an explicit kind, optional driver/SQLSTATE code, and message.
+	@Cold
 	pub fun New(kind: DbErrorKind, code: String, message: String) -> DbError {
 		DbError{ kind: kind; code: code; message: message }
 	}
 
 	/// Constructs a `Connect` error.
+	@Cold
 	pub fun Connect(message: String) -> DbError {
 		DbError{ kind: .Connect; code: ""; message: message }
 	}
 
 	/// Constructs an `Auth` error.
+	@Cold
 	pub fun Auth(message: String) -> DbError {
 		DbError{ kind: .Auth; code: ""; message: message }
 	}
 
 	/// Constructs a `Query` error.
+	@Cold
 	pub fun Query(message: String) -> DbError {
 		DbError{ kind: .Query; code: ""; message: message }
 	}
 
 	/// Constructs a `Constraint` error.
+	@Cold
 	pub fun Constraint(message: String) -> DbError {
 		DbError{ kind: .Constraint; code: ""; message: message }
 	}
 
 	/// Constructs a `NotFound` error.
+	@Cold
 	pub fun NotFound(message: String) -> DbError {
 		DbError{ kind: .NotFound; code: ""; message: message }
 	}
 
 	/// Constructs a `TxClosed` error.
+	@Cold
 	pub fun TxClosed(message: String) -> DbError {
 		DbError{ kind: .TxClosed; code: ""; message: message }
 	}
 
 	/// Constructs a `ConnClosed` error.
+	@Cold
 	pub fun ConnClosed(message: String) -> DbError {
 		DbError{ kind: .ConnClosed; code: ""; message: message }
 	}
 
 	/// Constructs a `TypeMismatch` error.
+	@Cold
 	pub fun TypeMismatch(message: String) -> DbError {
 		DbError{ kind: .TypeMismatch; code: ""; message: message }
 	}
 
 	/// Constructs a `Timeout` error.
+	@Cold
 	pub fun Timeout(message: String) -> DbError {
 		DbError{ kind: .Timeout; code: ""; message: message }
 	}
 
 	/// Constructs a `LimitExceeded` error.
+	@Cold
 	pub fun LimitExceeded(message: String) -> DbError {
 		DbError{ kind: .LimitExceeded; code: ""; message: message }
 	}
 
 	/// Constructs an `InvalidConfig` error.
+	@Cold
 	pub fun InvalidConfig(message: String) -> DbError {
 		DbError{ kind: .InvalidConfig; code: ""; message: message }
 	}
 
 	/// Constructs an `Io` error.
+	@Cold
 	pub fun Io(message: String) -> DbError {
 		DbError{ kind: .Io; code: ""; message: message }
 	}

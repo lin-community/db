@@ -2,9 +2,11 @@
 
 @file:When(BuildTarget.HAS_THREADS)
 
+import core.arch
 import core.atomic
+import std.runtime
 
-/// Internal mutual exclusion lock backed by built-in `Mutex[Bool]`.
+/// Mutual exclusion lock backed by built-in `Mutex[Bool]` for `Tx`, `Stmt`, and `MockDriver`.
 struct DbLock {
 	mu: Mutex[Bool]
 }
@@ -20,6 +22,45 @@ def DbLock {
 	@Inline
 	fun Run[T](self, fn: (^Bool) -> T) -> T {
 		self.mu.With(fn)
+	}
+}
+
+/// Adaptive spin+yield lock for `ConnectionPool` hot acquire/release paths (zero closure allocation).
+struct PoolLock {
+	locked: ^atomic.Bool
+}
+
+@Cold
+fun LockPoolContended(flag: ^atomic.Bool) {
+	var spins: I64 = 0
+	for !flag.CompareExchange(false, true) {
+		if spins < 32 {
+			arch.SpinHint()
+			spins += 1
+		} else {
+			runtime.Yield()
+			spins = 0
+		}
+	}
+}
+
+@Inline
+fun NewPoolLock() -> PoolLock {
+	PoolLock{ locked: box atomic.Bool.New(false) }
+}
+
+def PoolLock {
+	@Inline
+	fun Lock(self) {
+		let flag = self.locked
+		if !flag.CompareExchange(false, true) {
+			LockPoolContended(flag)
+		}
+	}
+
+	@Inline
+	fun Unlock(self) {
+		self.locked.Store(false)
 	}
 }
 
@@ -64,6 +105,7 @@ enum EnqueueWait {
 }
 
 /// Enqueues a waiter while `lock` is already held by the caller (atomic with saturation check).
+@Cold
 fun EnqueuePoolWaiterLocked(st: ^PoolState, timeoutMs: I64) -> EnqueueWait {
 	(*st).waitCount += 1
 	let w = NewPoolWaiter()
@@ -72,10 +114,11 @@ fun EnqueuePoolWaiterLocked(st: ^PoolState, timeoutMs: I64) -> EnqueueWait {
 }
 
 /// Suspends the current coroutine on an already-enqueued waiter channel outside `lock`.
+@Cold
 fun AwaitPoolWaiter(
 	pool: ConnectionPool,
 	st: ^PoolState,
-	lock: DbLock,
+	lock: PoolLock,
 	w: ^PoolWaiter,
 	remMs: I64,
 	timeoutMs: I64,
@@ -102,22 +145,24 @@ fun AwaitPoolWaiter(
 	}
 }
 
+@Cold
 fun HandleWaiterTimeout(
 	pool: ConnectionPool,
 	st: ^PoolState,
-	lock: DbLock,
+	lock: PoolLock,
 	w: ^PoolWaiter,
 	wch: Channel[WaitOutcome],
 ) -> WaitResult {
-	let wasDelivered = lock.Run { _ =>
-		if (*w).delivered {
-			return true
-		}
+	lock.Lock()
+	var wasDelivered = false
+	if (*w).delivered {
+		wasDelivered = true
+	} else {
 		(*w).cancelled = true
 		(*st).waitTimeoutCount += 1
 		PruneCancelledWaiters(st)
-		false
 	}
+	lock.Unlock()
 	if !wasDelivered {
 		return .TimedOut
 	}
@@ -140,8 +185,8 @@ fun HandleWaiterTimeout(
 			return .PoolClosed
 		}
 	}
-	lock.Run { _ =>
-		(*st).waitTimeoutCount += 1
-	}
+	lock.Lock()
+	(*st).waitTimeoutCount += 1
+	lock.Unlock()
 	.TimedOut
 }
