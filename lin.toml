@@ -1,6 +1,6 @@
 [package]
 name = "db"
-version = "0.2.4"
+version = "0.2.5"
 lin = ">=0.22.0"
 entry = "src"
 description = "Pure-Lin unified database abstraction layer (database/sql / JDBC-lite) with DbConn, DbValue, Row, Tx, Savepoint, WithTx, MockDriver, and sql-builder integration."

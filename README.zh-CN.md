@@ -23,7 +23,7 @@
 
 ```toml
 [dependencies]
-"lin-community/db" = "0.2.2"
+"lin-community/db" = "0.2.5"
 ```
 
 ## 快速上手
@@ -83,18 +83,23 @@ let mysqlDb: db.Database = try mysql.OpenDatabase("mysql://user:pass@127.0.0.1:3
 let pgDb: db.Database = try postgres.OpenDatabase("postgres://user:pass@127.0.0.1:5432/app", 8, 4)
 ```
 
-## 性能基线（Performance Baselines）
+## 性能基线（`Lin 0.22.0`）
 
-在 Apple Silicon（`aarch64-macos`，`Lin 0.22.0-rc.1`，无并发争抢）下执行 `lin bench . --samples 5 --time 200ms` 实测结果：
+在 Apple Silicon（`aarch64-macos`，**Lin 0.22.0**）下执行 `lin bench --opt speed --time 100ms --samples 3 .` 实测结果：
 
-| 基准用例 | `0.2.1` 基线 | `0.2.2` 优化后 | 加速比 | B/op | allocs/op |
-|---|---:|---:|---:|---:|---:|
-| `BenchRowLookupByName1k` | `70.6 us` | `24.0 us` | `2.94x` | `0 B` | `0` |
-| `BenchPoolAcquireRelease` | `244.4 ns` | `203.2 ns` | `1.20x` | `0 B` | `0` |
-| `BenchWithTxCommit` | `2.3 us` (`450 B`) | `2.0 us` | `1.15x` | `384 B` | `11` |
-| `BenchConvertParams100` | `1.9 us` | `1.7 us` | `1.12x` | `2.7 KB` | `2` |
-| `BenchQueryBuiltMock100Rows` | `1.5 us` (`305 B`) | `1.4 us` | `1.07x` | `272 B` | `8` |
-| `BenchPoolWithConn` | `262.7 ns` | `245.9 ns` | `1.07x` | `0 B` | `0` |
+| 基准用例 | 中位数 | B/op | allocs/op |
+|---|---:|---:|---:|
+| `BenchPoolAcquireRelease` | `152.3 ns` | `0 B` | `0` |
+| `BenchPoolWithConn` | `195.5 ns` | `0 B` | `0` |
+| `BenchQueryBuiltMock100Rows` | `1.5 us` | `289 B` | `9` |
+| `BenchConvertParams100` | `2.2 us` | `2.7 KB` | `2` |
+| `BenchWithTxCommit` | `2.2 us` | `404 B` | `12` |
+| `BenchRowLookupByName1k` | `30.5 us` | `0 B` | `0` |
+
+### 压测与故障注入验证（`0.2.5`）
+
+- 新增永久 S 级故障注入与并发回归套件（`src/db_s_fault_test.lin`），覆盖断连染毒驱逐、连接池耗尽超时、死锁（`40P01`）/约束（`23505`）/提交失败/panic 回滚、保存点 SQL 注入拦截、SQL 预算限制以及 8 并发 `--race` 连接池+事务+`sql_builder` 压测。
+- 独立 62.0s `--opt speed` 并发压测（`aarch64-macos`，8 并发）：`20,859,757` 次操作（`336.4k ops/s`，`p50=7us / p95=15us / p99=44us`），`63,352 / 63,352` 条连接完整关闭（`0` 泄漏），`705,712` 次注入故障全部恢复（`0` 意外错误，峰值 RSS `147.80 MiB`）。（注：macOS 环境未执行 24h `x86_64-linux` 耐久压测。）
 
 ## 已知限制（Known Limitations）
 

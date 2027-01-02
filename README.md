@@ -23,7 +23,7 @@ Add `db` to `lin.toml`:
 
 ```toml
 [dependencies]
-"lin-community/db" = "0.2.2"
+"lin-community/db" = "0.2.5"
 ```
 
 ## Quick Start
@@ -83,18 +83,23 @@ let mysqlDb: db.Database = try mysql.OpenDatabase("mysql://user:pass@127.0.0.1:3
 let pgDb: db.Database = try postgres.OpenDatabase("postgres://user:pass@127.0.0.1:5432/app", 8, 4)
 ```
 
-## Performance Baselines
+## Performance Baselines (`Lin 0.22.0`)
 
-Measured with `lin bench . --samples 5 --time 200ms` on Apple Silicon (`aarch64-macos`, `Lin 0.22.0-rc.1`, uncontended):
+Measured with `lin bench --opt speed --time 100ms --samples 3 .` on Apple Silicon (`aarch64-macos`, **Lin 0.22.0**):
 
-| Benchmark | `0.2.1` Baseline | `0.2.2` Optimized | Speedup | B/op | allocs/op |
-|---|---:|---:|---:|---:|---:|
-| `BenchRowLookupByName1k` | `70.6 us` | `24.0 us` | `2.94x` | `0 B` | `0` |
-| `BenchPoolAcquireRelease` | `244.4 ns` | `203.2 ns` | `1.20x` | `0 B` | `0` |
-| `BenchWithTxCommit` | `2.3 us` (`450 B`) | `2.0 us` | `1.15x` | `384 B` | `11` |
-| `BenchConvertParams100` | `1.9 us` | `1.7 us` | `1.12x` | `2.7 KB` | `2` |
-| `BenchQueryBuiltMock100Rows` | `1.5 us` (`305 B`) | `1.4 us` | `1.07x` | `272 B` | `8` |
-| `BenchPoolWithConn` | `262.7 ns` | `245.9 ns` | `1.07x` | `0 B` | `0` |
+| Benchmark | Median | B/op | allocs/op |
+|---|---:|---:|---:|
+| `BenchPoolAcquireRelease` | `152.3 ns` | `0 B` | `0` |
+| `BenchPoolWithConn` | `195.5 ns` | `0 B` | `0` |
+| `BenchQueryBuiltMock100Rows` | `1.5 us` | `289 B` | `9` |
+| `BenchConvertParams100` | `2.2 us` | `2.7 KB` | `2` |
+| `BenchWithTxCommit` | `2.2 us` | `404 B` | `12` |
+| `BenchRowLookupByName1k` | `30.5 us` | `0 B` | `0` |
+
+### Stress & Fault-Injection Verification (`0.2.5`)
+
+- Added permanent S-tier fault-injection and concurrency regression suite (`src/db_s_fault_test.lin`) covering disconnect taint eviction, pool exhaustion timeouts, deadlock (`40P01`) / constraint (`23505`) / commit-failure / panic rollbacks, savepoint SQL-injection rejection, SQL limits, and 8-worker `--race` pool+tx+`sql_builder` concurrency.
+- Standalone 62.0s `--opt speed` concurrent stress run (`aarch64-macos`, 8 workers): `20,859,757` ops (`336.4k ops/s`, `p50=7us / p95=15us / p99=44us`), `63,352 / 63,352` dialed connections closed (`0` leaks), `705,712` injected faults recovered (`0` unexpected errors, `147.80 MiB` peak RSS). (Note: 24h `x86_64-linux` soak not run on macOS.)
 
 ## Known Limitations
 

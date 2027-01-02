@@ -1,0 +1,492 @@
+//! Permanent S-tier fault-injection, security boundary, and concurrent `--race` tests for `db`.
+//! Covers disconnect taint-eviction, pool exhaustion timeouts, deadlock/constraint/commit-failure
+//! rollbacks, savepoint SQL-injection defense, limits, and multi-worker pool/tx/sql_builder stress.
+
+@file:When(BuildTarget.IS_TEST)
+
+import core.atomic
+import sql_builder
+import std.testing
+import std.time
+
+struct SFaultConnState {
+	id: I64
+	closed: Bool
+	failNextQuery: ?DbError
+	failNextExec: ?DbError
+	failCommit: ?DbError
+	failHealth: Bool
+	closedCounter: ^atomic.I64
+}
+
+struct SFaultConn {
+	st: ^SFaultConnState
+	mu: DbLock
+}
+
+def SFaultConn: DbConn {
+	pub fun QueryParams(self, sql: String, params: List[DbValue]) -> QueryResult ! DbError {
+		_ = params
+		let st = self.st
+		self.mu.Run[QueryResult ! DbError] { _ =>
+			if (*st).closed {
+				return .Err(DbError.ConnClosed("s-fault: conn closed"))
+			}
+			if sql == "SELECT 1" && (*st).failHealth {
+				return .Err(DbError.Io("s-fault: health ping failed"))
+			}
+			if let .Some(e) = (*st).failNextQuery {
+				(*st).failNextQuery = .None
+				return .Err(e)
+			}
+			let cols = [ColumnMeta.New("id", "bigint"), ColumnMeta.New("name", "text")]
+			let row = Row.New(cols, [.Int((*st).id), .Text("ok")])
+			.Ok(QueryResult{ columns: cols; rows: [row]; rowsAffected: 1 })
+		}
+	}
+
+	pub fun ExecParams(self, sql: String, params: List[DbValue]) -> ExecResult ! DbError {
+		_ = sql
+		_ = params
+		let st = self.st
+		self.mu.Run[ExecResult ! DbError] { _ =>
+			if (*st).closed {
+				return .Err(DbError.ConnClosed("s-fault: conn closed"))
+			}
+			if let .Some(e) = (*st).failNextExec {
+				(*st).failNextExec = .None
+				return .Err(e)
+			}
+			.Ok(ExecResult{ rowsAffected: 1; lastInsertId: (*st).id })
+		}
+	}
+
+	pub fun Begin(self) -> Unit ! DbError {
+		let st = self.st
+		self.mu.Run[Unit ! DbError] { _ =>
+			if (*st).closed {
+				return .Err(DbError.ConnClosed("s-fault: conn closed"))
+			}
+			.Ok(.())
+		}
+	}
+
+	pub fun Commit(self) -> Unit ! DbError {
+		let st = self.st
+		self.mu.Run[Unit ! DbError] { _ =>
+			if (*st).closed {
+				return .Err(DbError.ConnClosed("s-fault: conn closed"))
+			}
+			if let .Some(e) = (*st).failCommit {
+				(*st).failCommit = .None
+				return .Err(e)
+			}
+			.Ok(.())
+		}
+	}
+
+	pub fun Rollback(self) -> Unit ! DbError {
+		let st = self.st
+		self.mu.Run[Unit ! DbError] { _ =>
+			if (*st).closed {
+				return .Err(DbError.ConnClosed("s-fault: conn closed"))
+			}
+			.Ok(.())
+		}
+	}
+
+	pub fun Close(self) {
+		let st = self.st
+		let didClose = self.mu.Run { _ =>
+			if (*st).closed {
+				return false
+			}
+			(*st).closed = true
+			true
+		}
+		if didClose {
+			_ = (*(*st).closedCounter).FetchAdd(1)
+		}
+	}
+}
+
+@Test
+fun TestSPoolDisconnectEvictionAndRecovery(t: ^testing.Test) {
+	let seq = box atomic.I64.New(0)
+	let closedCnt = box atomic.I64.New(0)
+	let nextQueryErr = box atomic.I64.New(0) // 1=Io(fatal), 2=Query(non-fatal), 3=ConnClosed(fatal)
+
+	let pool = match ConnectionPool.New(
+		=> {
+			let id = (*seq).FetchAdd(1) + 1
+			let mode = (*nextQueryErr).Swap(0)
+			let qErr: ?DbError = if mode == 1 {
+				.Some(DbError.Io("s-fault: tcp reset by peer"))
+			} else if mode == 2 {
+				.Some(DbError.New(.Query, "42601", "syntax error"))
+			} else if mode == 3 {
+				.Some(DbError.ConnClosed("s-fault: eof"))
+			} else {
+				.None
+			}
+			let st = box SFaultConnState{
+				id: id
+				closed: false
+				failNextQuery: qErr
+				failNextExec: .None
+				failCommit: .None
+				failHealth: false
+				closedCounter: closedCnt
+			}
+			.Ok(SFaultConn{ st: st; mu: NewLock() })
+		},
+		PoolConfig{
+			maxOpen: 2
+			maxIdle: 2
+			idleTimeoutMs: 0
+			maxLifetimeMs: 0
+			acquireTimeoutMs: 500
+			healthCheckOnAcquire: true
+		},
+	) {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail("ConnectionPool.New failed: " + e.ToString())
+			return
+		}
+	}
+
+	// 1. Fatal .Io disconnect must taint & evict the connection on release.
+	(*nextQueryErr).Store(1)
+	let r1 = pool.WithConn[I64] { pc =>
+		let qr = try pc.QueryParams("SELECT id FROM items", [])
+		.Ok(qr.rows.Len())
+	}
+	match r1 {
+		.Err(e) => t.Assert(e.kind == .Io, "expected Io error")
+		.Ok(_) => t.Fail("expected Io disconnect error")
+	}
+	let st1 = pool.Stats()
+	t.Equal(st1.open, 0)
+	t.Equal(st1.inUse, 0)
+	t.Equal(st1.idle, 0)
+	t.Equal((*closedCnt).Load(), 1)
+
+	// 2. Non-fatal SQL .Query error must NOT taint or close the connection.
+	(*nextQueryErr).Store(2)
+	let r2 = pool.WithConn[I64] { pc =>
+		let qr = try pc.QueryParams("SELECT bad", [])
+		.Ok(qr.rows.Len())
+	}
+	match r2 {
+		.Err(e) => {
+			t.Assert(e.kind == .Query, "expected Query error")
+			t.Equal(e.code, "42601")
+		}
+		.Ok(_) => t.Fail("expected SQL Query error")
+	}
+	let st2 = pool.Stats()
+	t.Equal(st2.open, 1)
+	t.Equal(st2.idle, 1)
+	t.Equal((*closedCnt).Load(), 1)
+
+	// 3. Subsequent healthy query reuses the surviving idle conn (id == 2).
+	let r3 = pool.WithConn[I64] { pc =>
+		let qr = try pc.QueryParams("SELECT id FROM items", [])
+		qr.rows[0].GetInt("id")
+	}
+	match r3 {
+		.Ok(id) => t.Equal(id, 2)
+		.Err(e) => t.Fail("expected reuse of healthy conn: " + e.ToString())
+	}
+
+	pool.Close()
+	t.Equal(pool.Stats().open, 0)
+	t.Equal((*closedCnt).Load(), 2)
+}
+
+@Test
+fun TestSPoolExhaustionTimeoutAndWaiterFairness(t: ^testing.Test) {
+	let mock = MockDriver.New(.Postgres)
+	let pool = match ConnectionPool.New(=> mock.Acquire(), PoolConfig{
+		maxOpen: 2
+		maxIdle: 2
+		idleTimeoutMs: 0
+		maxLifetimeMs: 0
+		acquireTimeoutMs: 25
+		healthCheckOnAcquire: false
+	}) {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail("pool init failed: " + e.ToString())
+			return
+		}
+	}
+
+	// Saturate both slots.
+	let c1 = match pool.Acquire() {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("c1 acquire failed: " + e.ToString())
+			return
+		}
+	}
+	let c2 = match pool.Acquire() {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("c2 acquire failed: " + e.ToString())
+			return
+		}
+	}
+
+	// TryAcquire must immediately return None without blocking.
+	match pool.TryAcquire() {
+		.Ok(opt) => t.Assert(opt.IsNone(), "TryAcquire must return None when pool is full")
+		.Err(e) => t.Fail("TryAcquire errored: " + e.ToString())
+	}
+
+	// Blocking Acquire must time out with Timeout / POOL_TIMEOUT.
+	match pool.Acquire() {
+		.Err(e) => {
+			t.Assert(e.kind == .Timeout, "expected Timeout on pool exhaustion")
+			t.Equal(e.code, "POOL_TIMEOUT")
+		}
+		.Ok(c) => {
+			c.Release()
+			t.Fail("expected pool exhaustion timeout")
+		}
+	}
+	t.Assert(pool.Stats().waitTimeoutCount >= 1, "waitTimeoutCount must increment")
+
+	// Release one slot concurrently while a waiter is queued -> waiter succeeds cleanly.
+	let done = Channel[I64].New(1)
+	_ = spawn {
+		let ok: I64 = match pool.Acquire() {
+			.Ok(pc) => {
+				pc.Release()
+				1
+			}
+			.Err(_) => 0
+		}
+		_ = done.TrySend(ok)
+	}
+	time.SleepMillis(5)
+	c1.Release()
+	let got = match <-done {
+		.Some(v) => v
+		.None => 0
+	}
+	t.Equal(got, 1)
+	c2.Release()
+
+	let after = pool.Stats()
+	t.Equal(after.inUse, 0)
+	t.Equal(after.idle, 2)
+	pool.Close()
+	t.Equal(mock.ActiveConns(), 0)
+}
+
+@Test
+fun TestSTxDeadlockRollbackSavepointAndInjectionDefense(t: ^testing.Test) {
+	let mock = MockDriver.New(.Postgres)
+	let pool = match ConnectionPool.New(=> mock.Acquire(), PoolConfig{
+		maxOpen: 4
+		maxIdle: 4
+		idleTimeoutMs: 0
+		maxLifetimeMs: 0
+		acquireTimeoutMs: 500
+		healthCheckOnAcquire: false
+	}) {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail("pool init failed: " + e.ToString())
+			return
+		}
+	}
+	let database = Database.FromPool(.Postgres, "mock-s", pool, DbLimits.Default())
+
+	// 1. Deadlock SQLSTATE 40P01 inside WithTx triggers automatic rollback and preserves code.
+	mock.PushError(DbError.New(.Query, "40P01", "deadlock detected"))
+	let dlRes = database.WithTx { tx =>
+		_ = try tx.Exec("UPDATE accounts SET bal = bal - 10 WHERE id = $1", [.Int(1)])
+		.Ok(.())
+	}
+	match dlRes {
+		.Err(e) => {
+			t.Assert(e.kind == .Query, "deadlock kind")
+			t.Equal(e.code, "40P01")
+		}
+		.Ok(_) => t.Fail("deadlock must fail tx")
+	}
+
+	// 2. Savepoint SQL-injection names must be rejected before reaching driver.
+	let spRes = database.WithTx { tx =>
+		for badSp in ["", "1bad", "sp; DROP TABLE users", "sp-dash", "sp name", "sp\0nul"] {
+			match tx.Savepoint(badSp) {
+				.Err(e) => t.Assert(e.kind == .InvalidConfig, "bad savepoint must fail InvalidConfig")
+				.Ok(_) => return .Err(DbError.Query("accepted forbidden savepoint: " + badSp))
+			}
+		}
+		try tx.Savepoint("sp_valid_1")
+		try tx.RollbackTo("sp_valid_1")
+		try tx.ReleaseSavepoint("sp_valid_1")
+		.Ok(.())
+	}
+	t.Assert(spRes.IsOk(), "valid savepoint lifecycle should succeed")
+
+	// 3. Commit failure rolls back, discards tainted slot, and propagates error.
+	mock.PushCommitError(DbError.New(.Constraint, "40001", "serialization failure on commit"))
+	let commitFail = database.WithTx { tx =>
+		_ = try tx.Exec("INSERT INTO ledger(v) VALUES ($1)", [.Int(99)])
+		.Ok(.())
+	}
+	match commitFail {
+		.Err(e) => {
+			t.Assert(e.kind == .Constraint, "commit failure kind")
+			t.Equal(e.code, "40001")
+		}
+		.Ok(_) => t.Fail("commit failure must propagate")
+	}
+
+	// 4. Panic inside WithTx rolls back cleanly without leaking pool slots.
+	let panicked = recover {
+		_ = database.WithTx { tx =>
+			_ = tx.Exec("UPDATE accounts SET bal = 0", [])
+			panic "injected worker panic"
+		}
+	}
+	t.Assert(panicked.IsErr(), "panic inside WithTx must re-panic after rollback")
+
+	// 5. Sql limits enforcement rejects oversized SQL before acquiring connection.
+	let tightDb = Database.FromPool(
+		.Postgres,
+		"mock-tight",
+		pool,
+		DbLimits{ maxSqlBytes: 16; maxParams: 2; maxRows: 10 },
+	)
+	match tightDb.Query("SELECT * FROM very_long_table_name_exceeding_limit", []) {
+		.Err(e) => t.Assert(e.kind == .LimitExceeded, "oversized SQL must return LimitExceeded")
+		.Ok(_) => t.Fail("oversized SQL must fail")
+	}
+
+	t.Equal(pool.Stats().inUse, 0)
+	database.Close()
+	t.Equal(mock.ActiveConns(), 0)
+}
+
+@Test
+fun TestSConcurrentPoolTxQueryBuilderFaultRace(t: ^testing.Test) {
+	let seq = box atomic.I64.New(0)
+	let closedCnt = box atomic.I64.New(0)
+	let pool = match ConnectionPool.New(
+		=> {
+			let id = (*seq).FetchAdd(1) + 1
+			let st = box SFaultConnState{
+				id: id
+				closed: false
+				failNextQuery: if id % 7 == 0 {
+					.Some(DbError.Io("transient disconnect"))
+				} else {
+					.None
+				}
+				failNextExec: .None
+				failCommit: .None
+				failHealth: false
+				closedCounter: closedCnt
+			}
+			.Ok(SFaultConn{ st: st; mu: NewLock() })
+		},
+		PoolConfig{
+			maxOpen: 4
+			maxIdle: 4
+			idleTimeoutMs: 0
+			maxLifetimeMs: 0
+			acquireTimeoutMs: 2000
+			healthCheckOnAcquire: true
+		},
+	) {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail("pool init failed: " + e.ToString())
+			return
+		}
+	}
+	let database = Database.FromPool(.Postgres, "stress-race", pool, DbLimits.Default())
+	let built = match sql_builder.SelectBuilder
+		.New()
+		.From("orders")
+		.Columns(["id", "name"])
+		.Where(sql_builder.Cond.EqInt("active", 1))
+		.Build(.Postgres) {
+		.Ok(q) => q
+		.Err(e) => {
+			t.Fail("sql_builder failed: " + e.ToString())
+			return
+		}
+	}
+
+	let workers: I64 = 8
+	let iters: I64 = 40
+	let done = Channel[I64].New(workers)
+	var w: I64 = 0
+	for w < workers {
+		let wid = w
+		_ = spawn {
+			var errs: I64 = 0
+			var i: I64 = 0
+			for i < iters {
+				match database.QueryBuilt(built) {
+					.Ok(qr) => {
+						if qr.rows.Len() != 1 {
+							errs += 1
+						}
+					}
+					.Err(e) => {
+						// Only injected transient Io disconnect is expected.
+						if e.kind != .Io {
+							errs += 1
+						}
+					}
+				}
+				if i % 4 == 0 {
+					let txRes = database.WithTx { tx =>
+						try tx.Savepoint("sp_w")
+						if (i + wid) % 8 == 0 {
+							try tx.RollbackTo("sp_w")
+							return .Err(DbError.New(.Query, "40P01", "injected deadlock"))
+						}
+						_ = try tx.Exec("UPDATE orders SET status = $1 WHERE id = $2", [.Text("paid"), .Int(i)])
+						try tx.ReleaseSavepoint("sp_w")
+						.Ok(.())
+					}
+					match txRes {
+						.Ok(_) => {}
+						.Err(e) => {
+							if e.code != "40P01" && e.kind != .Io {
+								errs += 1
+							}
+						}
+					}
+				}
+				i += 1
+			}
+			_ = done.TrySend(errs)
+		}
+		w += 1
+	}
+
+	var totalErrs: I64 = 0
+	var k: I64 = 0
+	for k < workers {
+		match <-done {
+			.Some(e) => totalErrs += e
+			.None => totalErrs += 1
+		}
+		k += 1
+	}
+	t.Equal(totalErrs, 0)
+	t.Equal(pool.Stats().inUse, 0)
+	database.Close()
+	t.Equal(pool.Stats().open, 0)
+	t.Equal((*closedCnt).Load(), (*seq).Load())
+}
